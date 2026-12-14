@@ -224,11 +224,12 @@ function updateCameraButtonsUI() {
   dom.reverseBtn.classList.toggle('reverse-active', reverseMode);
   dom.reverseBtn.textContent = reverseMode ? '⬆️ קדימה' : '🔄 רוורס';
 
-  // Lens toggle button (hidden/disabled while in reverse selfie mode)
+  // Hide the 1x/0.5x lens button when the browser doesn't expose an ultrawide option (or during reverse mode)
+  const canToggleWide = config.simulationMode || camera.hasUltrawideOption();
+  dom.lensToggleBtn.classList.toggle('hidden', reverseMode || !canToggleWide);
+
   const isWide = config.simulationMode ? simUltrawide : camera.ultrawideActive;
-  dom.lensToggleBtn.disabled = reverseMode;
-  dom.lensToggleBtn.style.opacity = reverseMode ? '0.45' : '1';
-  dom.lensToggleBtn.textContent = reverseMode ? 'סלפי' : isWide ? '0.5x' : '1x';
+  dom.lensToggleBtn.textContent = isWide ? '0.5x' : '1x';
   dom.lensToggleBtn.classList.toggle('active', !reverseMode && isWide);
 
   if (reverseMode) {
