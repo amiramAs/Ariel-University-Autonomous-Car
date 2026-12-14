@@ -6,6 +6,8 @@ import { calibrateFloorFromBuffer, analyzeFloorBuffer } from '../js/perception.j
 import {
   computeCameraHeadingDeg,
   computeTargetRelativeAngle,
+  computeTapAngleOffsetDeg,
+  projectTargetToScreenX,
   wrapAngleDeg,
 } from '../js/sensors.js';
 import { decideNavigationFrame, NavigationPlanner } from '../js/planner.js';
@@ -191,4 +193,37 @@ test('Planner smoothing: ignores a single noisy frame but reacts quickly to cons
   // Second consecutive STOP frame -> immediate STOP for safety!
   out = planner.update(blockedSectors, 0);
   assert.equal(out.command, COMMANDS.STOP);
+});
+
+test('Tap-to-Go: screen tap converts to target angle offset and projects back accurately', () => {
+  // Tapping 75% across a 108° ultrawide frame -> +27° to the right
+  const offset = computeTapAngleOffsetDeg(0.75, 108);
+  assert.ok(Math.abs(offset - 27) < 1e-6);
+
+  // Projecting +27° back on a 108° FOV lands exactly on x = 0.75
+  const screenX = projectTargetToScreenX(27, 108);
+  assert.ok(Math.abs(screenX - 0.75) < 1e-6);
+
+  // Off-screen target at -70° on a 68° lens projects < 0 (triggers left edge indicator)
+  assert.ok(projectTargetToScreenX(-70, 68) < 0);
+});
+
+test('Planner reverse mode: returns REVERSE when rear is clear and STOP when blocked behind', () => {
+  const clearRear = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: 0.85,
+    hitDetected: false,
+  }));
+  const revOk = decideNavigationFrame(clearRear, 40, DEFAULT_CONFIG, { reverseMode: true });
+  assert.equal(revOk.command, COMMANDS.REVERSE);
+
+  const blockedRear = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: index === 3 ? 0.12 : 0.7,
+    hitDetected: true,
+  }));
+  const revStop = decideNavigationFrame(blockedRear, 0, DEFAULT_CONFIG, { reverseMode: true });
+  assert.equal(revStop.command, COMMANDS.STOP);
 });
