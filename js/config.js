@@ -15,7 +15,8 @@ export const DEFAULT_CONFIG = {
   // Virtual LiDAR sectors (odd number recommended so there is an exact center ray)
   sectorCount: 7,
   sectorHalfWidthPx: 4, // Horizontal averaging band around each ray center
-  cameraFovDeg: 68,     // Typical Pixel 9a rear main camera horizontal FOV (~68-72 deg)
+  cameraFovDeg: 68,     // Auto-updated when switching 1x (~68°), 0.5x ultrawide (~108°), or selfie (~78°)
+  preferUltrawide: false,
 
   // Floor color & edge detection (YCbCr space — more resilient to shadows than raw RGB)
   chromaTolerance: 22,      // Max Euclidean distance in (Cb, Cr) from calibrated floor
@@ -46,6 +47,7 @@ export const COMMANDS = Object.freeze({
   FORWARD: 'FORWARD',
   LEFT: 'LEFT',
   RIGHT: 'RIGHT',
+  REVERSE: 'REVERSE',
   STOP: 'STOP',
 });
 
@@ -67,6 +69,12 @@ export const COMMAND_META = Object.freeze({
     code: 'R',
     color: '#f59e0b',
     bgTint: 'rgba(245, 158, 11, 0.22)',
+  },
+  [COMMANDS.REVERSE]: {
+    label: 'רוורס',
+    code: 'B',
+    color: '#a855f7',
+    bgTint: 'rgba(168, 85, 247, 0.26)',
   },
   [COMMANDS.STOP]: {
     label: 'עצור',

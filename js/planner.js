@@ -17,8 +17,11 @@ function clamp(v, min, max) {
 
 /**
  * Stateless single-frame steering decision (easy to test and reason about).
+ * Supports both normal forward driving and `reverseMode` (selfie backup camera).
  */
-export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config) {
+export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config, options = {}) {
+  const reverseMode = Boolean(options.reverseMode);
+
   if (!sectors || sectors.length === 0) {
     return {
       command: COMMANDS.STOP,
@@ -40,6 +43,48 @@ export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config) {
   const centerSector = sectors[centerIdx];
   const leftFront = sectors[Math.max(0, centerIdx - 1)];
   const rightFront = sectors[Math.min(n - 1, centerIdx + 1)];
+
+  // Reverse camera mode (selfie camera looking backward)
+  if (reverseMode) {
+    const rearBlocked =
+      centerSector.clearance < stopThr ||
+      (leftFront.clearance < stopThr && rightFront.clearance < stopThr);
+
+    if (rearBlocked) {
+      return {
+        command: COMMANDS.STOP,
+        bestSectorIndex: -1,
+        steeringAngleDeg: 0,
+        reason: 'עצור — מכשול מאחור!',
+        scores: sectors.map((s) => s.clearance),
+      };
+    }
+
+    // Find safest rear sector to highlight on overlay
+    let bestRearIdx = centerIdx;
+    let bestRearVal = centerSector.clearance;
+    for (let i = 0; i < n; i++) {
+      if (sectors[i].clearance > bestRearVal + 0.12) {
+        bestRearVal = sectors[i].clearance;
+        bestRearIdx = i;
+      }
+    }
+
+    const sideHint =
+      bestRearIdx < centerIdx
+        ? 'רוורס פנוי (מרווח יותר משמאל)'
+        : bestRearIdx > centerIdx
+          ? 'רוורס פנוי (מרווח יותר מימין)'
+          : 'הדרך מאחור פנויה — סע ברוורס';
+
+    return {
+      command: COMMANDS.REVERSE,
+      bestSectorIndex: bestRearIdx,
+      steeringAngleDeg: sectors[bestRearIdx].angleDeg,
+      reason: sideHint,
+      scores: sectors.map((s) => s.clearance),
+    };
+  }
 
   // Emergency STOP if the entire front corridor is blocked right in front of the bumper
   const frontBlocked =
@@ -165,8 +210,8 @@ export class NavigationPlanner {
     this.currentCommand = COMMANDS.STOP;
   }
 
-  update(sectors, targetRelativeAngleDeg, config = this.config) {
-    const raw = decideNavigationFrame(sectors, targetRelativeAngleDeg, config);
+  update(sectors, targetRelativeAngleDeg, config = this.config, options = {}) {
+    const raw = decideNavigationFrame(sectors, targetRelativeAngleDeg, config, options);
     const winSize = Math.max(1, Math.round(config.smoothingFrames ?? 7));
     const stopFast = Math.max(1, Math.round(config.stopFastFrames ?? 2));
 
@@ -194,6 +239,7 @@ export class NavigationPlanner {
         [COMMANDS.FORWARD]: 0,
         [COMMANDS.LEFT]: 0,
         [COMMANDS.RIGHT]: 0,
+        [COMMANDS.REVERSE]: 0,
         [COMMANDS.STOP]: 0,
       };
       for (const cmd of this.history) {

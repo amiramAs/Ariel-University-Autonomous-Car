@@ -73,12 +73,32 @@ export function computeTargetRelativeAngle(targetHeadingDeg, currentHeadingDeg) 
   return wrapAngleDeg(targetHeadingDeg - currentHeadingDeg);
 }
 
+/**
+ * Converts a normalized horizontal tap position [0..1] on the camera view into
+ * a signed angle offset in degrees relative to the camera center (-left, +right).
+ */
+export function computeTapAngleOffsetDeg(normX, fovDeg = 68) {
+  return (normX - 0.5) * fovDeg;
+}
+
+/**
+ * Projects a relative target angle (degrees) back into a normalized horizontal screen X [0..1].
+ * Values < 0 mean the target is currently off-screen to the left; > 1 means off-screen to the right.
+ */
+export function projectTargetToScreenX(targetRelativeAngleDeg, fovDeg = 68) {
+  if (targetRelativeAngleDeg === null || targetRelativeAngleDeg === undefined) return null;
+  if (!fovDeg) return 0.5;
+  return 0.5 + targetRelativeAngleDeg / fovDeg;
+}
+
 export class HeadingSensor {
   constructor() {
     this.supported = typeof window !== 'undefined' && 'DeviceOrientationEvent' in window;
     this.active = false;
     this.currentHeadingDeg = null;
     this.targetHeadingDeg = null;
+    this.targetNormY = 0.45; // Visual vertical anchor for Tap-to-Go marker
+    this.targetIsFromTap = false;
     this.smoothedSin = null;
     this.smoothedCos = null;
     this.virtualHeadingDeg = null; // Used in simulation/desktop testing
@@ -160,19 +180,29 @@ export class HeadingSensor {
   }
 
   lockTargetHeading() {
-    const heading = this.getEffectiveHeading();
+    return this.lockTargetWithOffset(0, 0.44, false);
+  }
+
+  /**
+   * Locks a target heading at `offsetDeg` relative to the phone's current heading
+   * (used by Tap-to-Go when the user taps a point anywhere on the screen).
+   */
+  lockTargetWithOffset(offsetDeg = 0, normY = 0.45, fromTap = true) {
+    let heading = this.getEffectiveHeading();
     if (heading === null) {
       // Fallback for desktop testing without sensors: lock virtual 0°
       this.virtualHeadingDeg = 0;
-      this.targetHeadingDeg = 0;
-      return true;
+      heading = 0;
     }
-    this.targetHeadingDeg = heading;
-    return true;
+    this.targetHeadingDeg = normalizeHeadingDeg(heading + offsetDeg);
+    this.targetNormY = Math.max(0.18, Math.min(0.85, normY));
+    this.targetIsFromTap = fromTap;
+    return this.targetHeadingDeg;
   }
 
   clearTargetHeading() {
     this.targetHeadingDeg = null;
+    this.targetIsFromTap = false;
   }
 
   getTargetRelativeAngle() {
@@ -187,6 +217,8 @@ export class HeadingSensor {
       isVirtual: this.virtualHeadingDeg !== null,
       currentHeadingDeg: this.getEffectiveHeading(),
       targetHeadingDeg: this.targetHeadingDeg,
+      targetNormY: this.targetNormY,
+      targetIsFromTap: this.targetIsFromTap,
       targetRelativeAngleDeg: this.getTargetRelativeAngle(),
     };
   }
