@@ -1,13 +1,19 @@
 /**
  * Main Application Controller.
- * Connects Camera/Simulator -> FloorPerception -> HeadingSensor -> NavigationPlanner -> OutputController.
+ * Connects CameraManager / Simulator -> FloorPerception -> HeadingSensor -> NavigationPlanner -> OutputController.
+ *
+ * Features:
+ * - Tap anywhere on screen to set a Tap-to-Go target point (🎯)
+ * - 0.5x Ultrawide / 1x Normal rear lens toggle + manual rear lens picker
+ * - Selfie camera Reverse Mode (🔄 רוורס) with mirrored preview and obstacle detection behind the car
  */
 
-import { DEFAULT_CONFIG, loadConfig, saveConfig } from './config.js';
+import { DEFAULT_CONFIG, COMMANDS, loadConfig, saveConfig } from './config.js';
 import { FloorPerception } from './perception.js';
-import { HeadingSensor } from './sensors.js';
+import { HeadingSensor, computeTapAngleOffsetDeg } from './sensors.js';
 import { NavigationPlanner } from './planner.js';
 import { OutputController, drawPerceptionOverlay } from './output.js';
+import { CameraManager, CAMERA_FOV } from './camera.js';
 import { RoomSimulator } from './simulator.js';
 
 const dom = {
@@ -18,15 +24,18 @@ const dom = {
   headingBadge: document.getElementById('headingBadge'),
   floorSwatch: document.getElementById('floorSwatch'),
   fpsBadge: document.getElementById('fpsBadge'),
+  lensToggleBtn: document.getElementById('lensToggleBtn'),
   arrowIcon: document.getElementById('arrowIcon'),
   commandLabel: document.getElementById('commandLabel'),
   commandReason: document.getElementById('commandReason'),
   toast: document.getElementById('toast'),
+  reversePromptBtn: document.getElementById('reversePromptBtn'),
   startOverlay: document.getElementById('startOverlay'),
   startCameraBtn: document.getElementById('startCameraBtn'),
   startSimBtn: document.getElementById('startSimBtn'),
   startError: document.getElementById('startError'),
   lockHeadingBtn: document.getElementById('lockHeadingBtn'),
+  reverseBtn: document.getElementById('reverseBtn'),
   calibrateBtn: document.getElementById('calibrateBtn'),
   pauseBtn: document.getElementById('pauseBtn'),
   settingsBtn: document.getElementById('settingsBtn'),
@@ -45,6 +54,9 @@ const dom = {
   simScenarioBlocked: document.getElementById('simScenarioBlocked'),
   simScenarioClear: document.getElementById('simScenarioClear'),
   // Settings inputs
+  optRearLens: document.getElementById('optRearLens'),
+  optFov: document.getElementById('optFov'),
+  valFov: document.getElementById('valFov'),
   optDebugOverlay: document.getElementById('optDebugOverlay'),
   optSound: document.getElementById('optSound'),
   optChroma: document.getElementById('optChroma'),
@@ -67,6 +79,7 @@ const stageCtx = dom.stageCanvas.getContext('2d');
 const overlayCtx = dom.overlayCanvas.getContext('2d');
 
 let config = loadConfig();
+const camera = new CameraManager(dom.video);
 const perception = new FloorPerception(config);
 const sensors = new HeadingSensor();
 const planner = new NavigationPlanner(config);
@@ -85,16 +98,18 @@ const output = new OutputController(
   }
 );
 
-let mediaStream = null;
 let running = false;
 let paused = false;
+let reverseMode = false;
+let simUltrawide = false;
 let wakeLock = null;
 let rafId = null;
 let lastFrameTime = performance.now();
 let fpsEma = 30;
 let toastTimer = null;
+let stuckStopSince = null;
 
-function showToast(msg, durationMs = 2000) {
+function showToast(msg, durationMs = 2200) {
   dom.toast.textContent = msg;
   dom.toast.classList.add('visible');
   clearTimeout(toastTimer);
@@ -118,9 +133,9 @@ function resizeCanvases() {
 
 /**
  * Draws source (video or simCanvas) to stageCanvas with exact center-crop ("cover"),
- * so perception, overlay rays, and tap-to-calibrate share 100% identical coordinates.
+ * optionally mirrored horizontally for natural selfie reverse-camera orientation.
  */
-function drawCoverFrame(source, srcW, srcH) {
+function drawCoverFrame(source, srcW, srcH, mirrorX = false) {
   const dstW = dom.stageCanvas.width;
   const dstH = dom.stageCanvas.height;
   if (!srcW || !srcH || !dstW || !dstH) return false;
@@ -140,7 +155,13 @@ function drawCoverFrame(source, srcW, srcH) {
     sy = (srcH - sh) / 2;
   }
 
+  stageCtx.save();
+  if (mirrorX) {
+    stageCtx.translate(dstW, 0);
+    stageCtx.scale(-1, 1);
+  }
   stageCtx.drawImage(source, sx, sy, sw, sh, 0, 0, dstW, dstH);
+  stageCtx.restore();
   return true;
 }
 
@@ -154,42 +175,59 @@ async function requestWakeLock() {
   }
 }
 
-function stopCamera() {
-  if (mediaStream) {
-    for (const track of mediaStream.getTracks()) {
-      track.stop();
-    }
-    mediaStream = null;
+function populateRearLensSelector() {
+  const sel = dom.optRearLens;
+  sel.innerHTML = '';
+  if (camera.rearDevices.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'מצלמה ראשית (ברירת מחדל)';
+    sel.appendChild(opt);
+    return;
   }
-  dom.video.srcObject = null;
+
+  camera.rearDevices.forEach((dev, idx) => {
+    const opt = document.createElement('option');
+    opt.value = dev.deviceId;
+    const rawName = dev.label ? dev.label.trim() : `מצלמה אחורית ${idx + 1}`;
+    opt.textContent = rawName.length > 30 ? rawName.slice(0, 30) + '…' : rawName;
+    if (dev.deviceId === camera.currentDeviceId) {
+      opt.selected = true;
+    }
+    sel.appendChild(opt);
+  });
+}
+
+function updateCameraButtonsUI() {
+  // Reverse button
+  dom.reverseBtn.classList.toggle('reverse-active', reverseMode);
+  dom.reverseBtn.textContent = reverseMode ? '⬆️ קדימה' : '🔄 רוורס';
+
+  // Lens toggle button (hidden/disabled while in reverse selfie mode)
+  const isWide = config.simulationMode ? simUltrawide : camera.ultrawideActive;
+  dom.lensToggleBtn.disabled = reverseMode;
+  dom.lensToggleBtn.style.opacity = reverseMode ? '0.45' : '1';
+  dom.lensToggleBtn.textContent = reverseMode ? 'סלפי' : isWide ? '0.5x' : '1x';
+  dom.lensToggleBtn.classList.toggle('active', !reverseMode && isWide);
+
+  if (reverseMode) {
+    dom.reversePromptBtn.classList.add('hidden');
+  }
 }
 
 async function startCameraMode() {
   dom.startError.classList.add('hidden');
   config.simulationMode = false;
+  reverseMode = false;
   sensors.setVirtualHeading(null);
   dom.simBar.classList.add('hidden');
   dom.switchModeBtn.textContent = 'עבור לסימולציה';
 
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    dom.startError.textContent =
-      'גישה למצלמה לא זמינה בדפדפן זה. ודא שהדף פתוח ב-HTTPS (למשל GitHub Pages), או נסה מצב סימולציה.';
-    dom.startError.classList.remove('hidden');
-    return;
-  }
-
   try {
-    stopCamera();
-    mediaStream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-      },
-      audio: false,
-    });
-    dom.video.srcObject = mediaStream;
-    await dom.video.play();
+    const status = await camera.startRear({ preferUltrawide: Boolean(config.preferUltrawide) });
+    config.cameraFovDeg = status.estimatedFovDeg;
+    populateRearLensSelector();
+    syncSettingsUI();
 
     await sensors.start();
     await requestWakeLock();
@@ -200,7 +238,8 @@ async function startCameraMode() {
     running = true;
     paused = false;
     dom.pauseBtn.textContent = '⏸️ השהה';
-    showToast('המצלמה הופעלה — כוון אל היעד ולחץ "נעל יעד"', 2800);
+    updateCameraButtonsUI();
+    showToast('המצלמה פועלת — לחץ על נקודה במסך לבחירת יעד 🎯', 2800);
     startLoop();
   } catch (err) {
     dom.startError.textContent = `לא הצלחנו לפתוח מצלמה (${err.name || err.message}). בדוק הרשאות מצלמה או השתמש בסימולציה.`;
@@ -209,8 +248,9 @@ async function startCameraMode() {
 }
 
 async function startSimulationMode() {
-  stopCamera();
+  camera.stop();
   config.simulationMode = true;
+  reverseMode = false;
   dom.simBar.classList.remove('hidden');
   dom.switchModeBtn.textContent = 'עבור למצלמה';
   sensors.setVirtualHeading(Number(dom.simHeadingSlider.value) || 0);
@@ -220,8 +260,88 @@ async function startSimulationMode() {
   running = true;
   paused = false;
   dom.pauseBtn.textContent = '⏸️ השהה';
-  showToast('מצב סימולציה פעיל — בדוק מכשולים ונעילת יעד', 2400);
+  updateCameraButtonsUI();
+  showToast('סימולציה פעילה — לחץ על נקודה בתמונה לבחירת יעד 🎯', 2600);
   startLoop();
+}
+
+async function toggleReverseMode() {
+  if (!running) return;
+  const nextReverse = !reverseMode;
+
+  if (config.simulationMode) {
+    reverseMode = nextReverse;
+    perception.resetCalibration();
+    planner.reset();
+    updateCameraButtonsUI();
+    showToast(reverseMode ? '🔄 מצלמת רוורס (סימולציה)' : '⬆️ חזרה לנסיעה קדימה');
+    return;
+  }
+
+  try {
+    showToast(nextReverse ? 'עובר למצלמת סלפי (רוורס)...' : 'חוזר למצלמה אחורית...', 1400);
+    if (nextReverse) {
+      const status = await camera.startSelfie();
+      reverseMode = true;
+      config.cameraFovDeg = status.estimatedFovDeg;
+    } else {
+      const status = await camera.startRear({ preferUltrawide: Boolean(config.preferUltrawide) });
+      reverseMode = false;
+      config.cameraFovDeg = status.estimatedFovDeg;
+      populateRearLensSelector();
+    }
+    perception.resetCalibration();
+    planner.reset();
+    syncSettingsUI();
+    updateCameraButtonsUI();
+    showToast(
+      reverseMode
+        ? '🔄 מצלמת רוורס פעילה — שים לב לא לעמוד ישירות מול הסלפי'
+        : '⬆️ חזרה לנסיעה קדימה',
+      2500
+    );
+  } catch (err) {
+    showToast(`שגיאה בהחלפת מצלמה: ${err.message || err.name}`);
+  }
+}
+
+async function toggleUltrawideLens() {
+  if (!running || reverseMode) return;
+
+  if (config.simulationMode) {
+    simUltrawide = !simUltrawide;
+    config.preferUltrawide = simUltrawide;
+    config.cameraFovDeg = simUltrawide ? CAMERA_FOV.REAR_ULTRAWIDE : CAMERA_FOV.REAR_NORMAL;
+    saveConfig(config);
+    syncSettingsUI();
+    updateCameraButtonsUI();
+    showToast(simUltrawide ? 'עדשה רחבה 0.5x (FOV 108°)' : 'עדשה רגילה 1x (FOV 68°)');
+    return;
+  }
+
+  try {
+    const wantWide = !camera.ultrawideActive;
+    const status = await camera.setUltrawide(wantWide);
+    config.preferUltrawide = status.ultrawideActive;
+    config.cameraFovDeg = status.estimatedFovDeg;
+    saveConfig(config);
+    populateRearLensSelector();
+    syncSettingsUI();
+    updateCameraButtonsUI();
+    perception.resetCalibration();
+
+    if (status.warning) {
+      showToast(`${status.warning} (ניתן לבחור ידנית בהגדרות ⚙️)`, 3200);
+    } else {
+      showToast(
+        status.ultrawideActive
+          ? '🔭 עדשה רחבה 0.5x פעילה (FOV ~108°)'
+          : '📷 עדשה רגילה 1x פעילה (FOV ~68°)'
+      );
+    }
+  } catch (err) {
+    showToast(`שגיאה במעבר עדשה: ${err.message || err.name}`);
+  }
 }
 
 function startLoop() {
@@ -241,10 +361,16 @@ function startLoop() {
 
     let drawn = false;
     if (config.simulationMode) {
-      const simCanvas = simulator.render(dtMs / 1000);
-      drawn = drawCoverFrame(simCanvas, simCanvas.width, simCanvas.height);
+      const simCanvas = simulator.render(dtMs / 1000, { reverseMode });
+      drawn = drawCoverFrame(simCanvas, simCanvas.width, simCanvas.height, false);
     } else if (dom.video.readyState >= 2) {
-      drawn = drawCoverFrame(dom.video, dom.video.videoWidth, dom.video.videoHeight);
+      // Mirror horizontally when using selfie camera so Left/Right match natural rearview
+      drawn = drawCoverFrame(
+        dom.video,
+        dom.video.videoWidth,
+        dom.video.videoHeight,
+        reverseMode
+      );
     }
 
     if (!drawn) return;
@@ -262,19 +388,33 @@ function startLoop() {
     const planResult = planner.update(
       perceptionResult.sectors,
       headingState.targetRelativeAngleDeg,
-      config
+      config,
+      { reverseMode }
     );
 
-    // 3. Output (Canvas Debug Overlay + Giant HUD + optional BLE)
+    // Suggest reverse camera if stuck on STOP in forward mode for > 1.8s
+    if (!reverseMode && planResult.command === COMMANDS.STOP) {
+      if (stuckStopSince === null) stuckStopSince = now;
+      if (now - stuckStopSince > 1800) {
+        dom.reversePromptBtn.classList.remove('hidden');
+      }
+    } else {
+      stuckStopSince = null;
+      dom.reversePromptBtn.classList.add('hidden');
+    }
+
+    // 3. Output (AR Target Reticle + LiDAR Overlay + Giant HUD + optional BLE)
     drawPerceptionOverlay(
       overlayCtx,
       dom.overlayCanvas.width,
       dom.overlayCanvas.height,
       perceptionResult,
       planResult,
-      config
+      config,
+      headingState,
+      { reverseMode }
     );
-    output.renderCommand(planResult, headingState, config);
+    output.renderCommand(planResult, headingState, config, { reverseMode });
   };
 
   rafId = requestAnimationFrame(tick);
@@ -284,6 +424,9 @@ function startLoop() {
 function syncSettingsUI() {
   dom.optDebugOverlay.checked = Boolean(config.showDebugOverlay);
   dom.optSound.checked = Boolean(config.soundEnabled);
+
+  dom.optFov.value = Math.round(config.cameraFovDeg || 68);
+  dom.valFov.textContent = `${Math.round(config.cameraFovDeg || 68)}°`;
 
   dom.optChroma.value = config.chromaTolerance;
   dom.valChroma.textContent = config.chromaTolerance;
@@ -326,34 +469,56 @@ dom.lockHeadingBtn.addEventListener('click', async () => {
   }
   if (sensors.targetHeadingDeg !== null) {
     sensors.clearTargetHeading();
-    showToast('נעילת כיוון היעד שוחררה');
+    showToast('היעד שוחרר');
   } else {
     sensors.lockTargetHeading();
-    showToast('כיוון היעד ננעל! הרכב יחזור לכיוון זה אחרי עקיפות');
+    showToast('כיוון היעד ננעל קדימה 🎯');
   }
   updateLockButtonUI();
 });
 
+dom.reverseBtn.addEventListener('click', toggleReverseMode);
+dom.reversePromptBtn.addEventListener('click', toggleReverseMode);
+dom.lensToggleBtn.addEventListener('click', toggleUltrawideLens);
+
 dom.calibrateBtn.addEventListener('click', () => {
   if (perception.calibrateDefaultPatch()) {
-    showToast('הרצפה כוילה מחדש מהאזור הקדמי');
+    showToast('הרצפה כוילה מהריבוע הקדמי ✓');
   } else {
     perception.resetCalibration();
     showToast('מכייל רצפה...');
   }
 });
 
-// Tap anywhere on the camera canvas to sample floor color at that exact spot
-dom.overlayCanvas.addEventListener('click', (e) => {
+// Tap anywhere on the camera view -> Tap-to-Go target point (🎯)!
+dom.overlayCanvas.addEventListener('click', async (e) => {
   if (!running || paused) return;
+
+  if (reverseMode) {
+    showToast('מצב רוורס פעיל — לחץ "⬆️ קדימה" לבחירת יעד');
+    return;
+  }
+
+  if (!config.simulationMode && !sensors.active) {
+    await sensors.start();
+  }
+
   const rect = dom.overlayCanvas.getBoundingClientRect();
   const nx = (e.clientX - rect.left) / rect.width;
   const ny = (e.clientY - rect.top) / rect.height;
-  // Only calibrate on taps in the lower 60% of the screen (where floor lives)
-  if (ny < 0.35) return;
-  if (perception.calibrateAtPoint(nx, ny)) {
-    showToast('צבע הרצפה כויל לפי הנקודה שבחרת ✓');
-  }
+
+  const offsetDeg = computeTapAngleOffsetDeg(nx, config.cameraFovDeg || 68);
+  sensors.lockTargetWithOffset(offsetDeg, ny, true);
+  updateLockButtonUI();
+
+  const rounded = Math.round(offsetDeg);
+  const dirLabel =
+    Math.abs(rounded) <= 4
+      ? 'ישר קדימה'
+      : rounded > 0
+        ? `${rounded}° ימינה`
+        : `${Math.abs(rounded)}° שמאלה`;
+  showToast(`🎯 נבחרה נקודת יעד (${dirLabel})`, 2000);
 });
 
 dom.pauseBtn.addEventListener('click', () => {
@@ -361,18 +526,43 @@ dom.pauseBtn.addEventListener('click', () => {
   paused = !paused;
   dom.pauseBtn.textContent = paused ? '▶️ המשך' : '⏸️ השהה';
   if (paused) {
-    output.ble.sendCommand('STOP');
+    output.ble.sendCommand(COMMANDS.STOP);
     showToast('מושהה');
   }
 });
 
 dom.settingsBtn.addEventListener('click', () => {
+  populateRearLensSelector();
   syncSettingsUI();
   dom.settingsDrawer.classList.remove('hidden');
 });
 
 dom.closeSettingsBtn.addEventListener('click', () => {
   dom.settingsDrawer.classList.add('hidden');
+});
+
+dom.optRearLens.addEventListener('change', async () => {
+  const deviceId = dom.optRearLens.value;
+  if (!deviceId || config.simulationMode) return;
+  try {
+    reverseMode = false;
+    const status = await camera.selectRearDevice(deviceId);
+    config.cameraFovDeg = status.estimatedFovDeg;
+    config.preferUltrawide = status.ultrawideActive;
+    saveConfig(config);
+    perception.resetCalibration();
+    syncSettingsUI();
+    updateCameraButtonsUI();
+    showToast(`עדשה הוחלפה: ${status.currentLabel || 'אחורית'}`);
+  } catch (err) {
+    showToast(`לא ניתן לעבור לעדשה: ${err.message || err.name}`);
+  }
+});
+
+dom.optFov.addEventListener('input', () => {
+  config.cameraFovDeg = Number(dom.optFov.value);
+  dom.valFov.textContent = `${config.cameraFovDeg}°`;
+  saveConfig(config);
 });
 
 dom.switchModeBtn.addEventListener('click', () => {
@@ -495,4 +685,5 @@ window.addEventListener('resize', resizeCanvases);
 
 syncSettingsUI();
 updateLockButtonUI();
+updateCameraButtonsUI();
 resizeCanvases();

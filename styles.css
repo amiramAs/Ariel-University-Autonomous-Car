@@ -106,6 +106,32 @@ body {
   display: inline-block;
 }
 
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pill-btn {
+  height: 42px;
+  min-width: 50px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 800;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+
+.pill-btn.active {
+  background: rgba(14, 116, 144, 0.85);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
 .icon-btn {
   width: 42px;
   height: 42px;
@@ -188,6 +214,10 @@ body {
   transform: rotate(-90deg);
 }
 
+.arrow-icon[data-command="REVERSE"] .svg-arrow {
+  transform: rotate(180deg);
+}
+
 .command-text {
   min-width: 0;
   flex: 1;
@@ -261,25 +291,45 @@ body {
   background: rgba(255, 255, 255, 0.2);
 }
 
+/* Quick Reverse Suggestion Pill */
+.reverse-prompt {
+  position: absolute;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 64px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  padding: 10px 16px;
+  border-radius: 999px;
+  border: 1.5px solid #c084fc;
+  background: rgba(88, 28, 135, 0.92);
+  color: #f5f3ff;
+  font-size: 0.88rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+}
+
 /* Bottom Dock */
 .bottom-dock {
   position: absolute;
   bottom: max(12px, env(safe-area-inset-bottom));
-  left: 12px;
-  right: 12px;
+  left: 10px;
+  right: 10px;
   display: grid;
-  grid-template-columns: 1.2fr 1fr 0.9fr;
-  gap: 8px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
   z-index: 10;
 }
 
 .dock-btn {
   height: 50px;
+  padding: 0 6px;
   border-radius: 14px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 0.94rem;
+  font-size: 0.84rem;
   font-weight: 700;
   cursor: pointer;
   backdrop-filter: blur(8px);
@@ -293,6 +343,11 @@ body {
 .dock-btn.locked {
   background: #0f766e;
   border-color: #2dd4bf;
+}
+
+.dock-btn.reverse-active {
+  background: #7e22ce;
+  border-color: #c084fc;
 }
 
 .dock-btn:active {
@@ -486,6 +541,16 @@ body {
 .slider-row input[type="range"] {
   width: 100%;
   accent-color: #38bdf8;
+}
+
+.lens-select {
+  max-width: 185px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #1e293b;
+  color: #fff;
+  font-size: 0.82rem;
 }
 
 .small-btn {

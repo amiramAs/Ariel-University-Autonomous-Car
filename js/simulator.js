@@ -18,17 +18,18 @@ export class RoomSimulator {
     this.scenario = name;
   }
 
-  render(dtSec = 0.033) {
+  render(dtSec = 0.033, options = {}) {
     this.time += dtSec;
+    const reverseMode = Boolean(options.reverseMode);
     const { canvas, ctx } = this;
     const w = canvas.width;
     const h = canvas.height;
     const horizonY = h * 0.38;
 
-    // 1. Back wall (lab classroom style)
+    // 1. Back wall (lab classroom style; slightly tinted purple-gray in reverse preview)
     const wallGrad = ctx.createLinearGradient(0, 0, 0, horizonY);
-    wallGrad.addColorStop(0, '#c8c3b8');
-    wallGrad.addColorStop(1, '#dfd9cc');
+    wallGrad.addColorStop(0, reverseMode ? '#b9b4c7' : '#c8c3b8');
+    wallGrad.addColorStop(1, reverseMode ? '#d4cfe0' : '#dfd9cc');
     ctx.fillStyle = wallGrad;
     ctx.fillRect(0, 0, w, horizonY);
 
@@ -63,6 +64,17 @@ export class RoomSimulator {
 
     // 3. Draw scenario obstacles
     const sway = Math.sin(this.time * 0.9) * 14;
+
+    if (reverseMode) {
+      // In simulated reverse mode: show an open rear floor unless user picks 'blocked'
+      if (this.scenario === 'blocked') {
+        this._drawBoxObstacle(w * 0.5, h * 0.88, w * 0.75, 110, '#581c87', '#7e22ce');
+      } else {
+        // Distant chair far behind on the right — safe to reverse!
+        this._drawBoxObstacle(w * 0.78, h * 0.56, 85, 70, '#334155', '#475569');
+      }
+      return this.canvas;
+    }
 
     if (this.scenario === 'center') {
       // Dark backpack sitting in the center-front of the room

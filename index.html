@@ -26,7 +26,10 @@
           <span id="fpsBadge">0 FPS</span>
         </span>
       </div>
-      <button id="settingsBtn" class="icon-btn" aria-label="הגדרות" title="הגדרות וכיול">⚙️</button>
+      <div class="top-actions">
+        <button id="lensToggleBtn" class="pill-btn" title="החלף בין עדשה רגילה (1x) לרחבה (0.5x)">1x</button>
+        <button id="settingsBtn" class="icon-btn" aria-label="הגדרות" title="הגדרות וכיול">⚙️</button>
+      </div>
     </header>
 
     <!-- Giant Operator Command HUD (upper half, clear of floor ROI) -->
@@ -67,9 +70,15 @@
       </div>
     </div>
 
+    <!-- Quick Reverse Suggestion Pill (appears if stuck on STOP in forward mode) -->
+    <button id="reversePromptBtn" class="reverse-prompt hidden">
+      תקוע מקדימה? לחץ למצלמת רוורס (סלפי) 🔄
+    </button>
+
     <!-- Bottom Thumb Controls -->
     <footer class="bottom-dock">
       <button id="lockHeadingBtn" class="dock-btn primary">🎯 נעל יעד</button>
+      <button id="reverseBtn" class="dock-btn">🔄 רוורס</button>
       <button id="calibrateBtn" class="dock-btn">🟫 כייל רצפה</button>
       <button id="pauseBtn" class="dock-btn">⏸️ השהה</button>
     </footer>
@@ -79,12 +88,13 @@
       <div class="start-card">
         <h1>🚗 רכב אוטונומי — דמו</h1>
         <p class="subtitle">
-          הימנעות ממכשולים בחדר (שיטה ב׳ — LiDAR מדומה על הרצפה) + נעילת כיוון יעד עם הג׳יירוסקופ.
+          הימנעות ממכשולים בחדר (LiDAR מדומה) + בחירת נקודת יעד בלחיצה על המסך + עדשה רחבה ומצלמת רוורס.
         </p>
         <ul class="tips-list">
-          <li>התקן את הטלפון על הקשת הקדמית בהטיה קלה למטה (~25°).</li>
-          <li>הפנה את הרכב לכיוון היעד ולחץ <strong>"נעל יעד"</strong>.</li>
-          <li>בכל רגע אפשר ללחוץ על הרצפה במסך כדי לכייל מחדש לתאורה.</li>
+          <li><strong>לחיצה על כל נקודה בתמונה</strong> מסמנת יעד (🎯) והרכב מנווט אליה ועוקף מכשולים בדרך.</li>
+          <li>לחץ <strong>0.5x / 1x</strong> למעלה כדי לעבור לעדשה הרחבה (זווית רחבה יותר בחדר צפוף).</li>
+          <li>לחץ <strong>🔄 רוורס</strong> כדי להפוך את מצלמת הסלפי למצלמת רוורס שמזהה מכשולים מאחור.</li>
+          <li><strong>כיול רצפה:</strong> ודא שיש רצפה פנויה בריבוע הלבן למטה ולחץ <strong>🟫 כייל רצפה</strong> רק אם התאורה השתנתה.</li>
         </ul>
         <div class="start-actions">
           <button id="startCameraBtn" class="big-btn primary">📷 הפעל מצלמה אחורית</button>
@@ -103,6 +113,24 @@
 
       <div class="drawer-body">
         <div class="setting-group">
+          <h3>מצלמה ועדשה</h3>
+          <label class="toggle-row">
+            <span>עדשה אחורית</span>
+            <select id="optRearLens" class="lens-select">
+              <option value="">אוטומטי (ראשית)</option>
+            </select>
+          </label>
+          <label class="slider-row">
+            <span>שדה ראייה (FOV) ל-Tap-to-Go: <strong id="valFov">68°</strong></span>
+            <input id="optFov" type="range" min="50" max="125" step="2" />
+          </label>
+          <label class="toggle-row">
+            <span>מעבר מקור וידאו</span>
+            <button id="switchModeBtn" class="small-btn">עבור לסימולציה</button>
+          </label>
+        </div>
+
+        <div class="setting-group">
           <h3>תצוגה וצליל</h3>
           <label class="toggle-row">
             <span>הצג קרני LiDAR מדומה</span>
@@ -115,10 +143,6 @@
           <label class="toggle-row">
             <span>מסך מלא</span>
             <button id="fullscreenBtn" class="small-btn">החלף</button>
-          </label>
-          <label class="toggle-row">
-            <span>מעבר מקור וידאו</span>
-            <button id="switchModeBtn" class="small-btn">עבור לסימולציה</button>
           </label>
         </div>
 

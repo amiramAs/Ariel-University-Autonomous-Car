@@ -6,12 +6,134 @@
  */
 
 import { COMMANDS, COMMAND_META } from './config.js';
+import { projectTargetToScreenX } from './sensors.js';
+
+/**
+ * Draws the Tap-to-Go AR target reticle (or off-screen edge arrow) on the overlay canvas.
+ */
+function drawTargetReticle(ctx, width, height, headingState, config) {
+  if (!headingState || headingState.targetHeadingDeg === null) return;
+  const relDeg = headingState.targetRelativeAngleDeg;
+  if (relDeg === null || relDeg === undefined) return;
+
+  const fovDeg = config.cameraFovDeg || 68;
+  const normX = projectTargetToScreenX(relDeg, fovDeg);
+  const normY = headingState.targetNormY ?? 0.44;
+  const cy = Math.max(height * 0.22, Math.min(height * 0.78, normY * height));
+
+  ctx.save();
+
+  // Off-screen indicator on left or right edge
+  if (normX < 0.06 || normX > 0.94) {
+    const isRight = normX > 0.94;
+    const edgeX = isRight ? width - 16 : 16;
+    const label = isRight
+      ? `🎯 ${Math.round(Math.abs(relDeg))}° ▶`
+      : `◀ ${Math.round(Math.abs(relDeg))}° 🎯`;
+
+    ctx.font = '700 14px system-ui, sans-serif';
+    const textW = ctx.measureText(label).width;
+    const padX = 12;
+    const boxW = textW + padX * 2;
+    const boxH = 32;
+    const boxX = isRight ? edgeX - boxW : edgeX;
+    const boxY = cy - boxH / 2;
+
+    ctx.fillStyle = 'rgba(14, 116, 144, 0.88)';
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, boxX + boxW / 2, cy);
+    ctx.restore();
+    return;
+  }
+
+  // On-screen AR target crosshair
+  const cx = normX * width;
+  const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.1;
+
+  // Vertical guide line down toward the floor ROI
+  ctx.setLineDash([4, 5]);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 20);
+  ctx.lineTo(cx, height * (config.roiBottom ?? 0.96));
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Outer pulsing ring
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 20 * pulse, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Inner ring + center dot
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crosshair ticks
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  const tickIn = 14;
+  const tickOut = 26;
+  ctx.beginPath();
+  ctx.moveTo(cx - tickOut, cy);
+  ctx.lineTo(cx - tickIn, cy);
+  ctx.moveTo(cx + tickIn, cy);
+  ctx.lineTo(cx + tickOut, cy);
+  ctx.moveTo(cx, cy - tickOut);
+  ctx.lineTo(cx, cy - tickIn);
+  ctx.moveTo(cx, cy + tickIn);
+  ctx.lineTo(cx, cy + tickOut);
+  ctx.stroke();
+
+  // Target badge above crosshair
+  ctx.font = '700 13px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.fillStyle = '#e0f2fe';
+  ctx.fillText('🎯 יעד', cx, cy - 28);
+
+  ctx.restore();
+}
 
 /**
  * Draws the Virtual LiDAR overlay directly onto the display canvas.
  */
-export function drawPerceptionOverlay(ctx, width, height, perceptionResult, planResult, config) {
+export function drawPerceptionOverlay(
+  ctx,
+  width,
+  height,
+  perceptionResult,
+  planResult,
+  config,
+  headingState = null,
+  options = {}
+) {
   ctx.clearRect(0, 0, width, height);
+  const reverseMode = Boolean(options.reverseMode);
+
+  // Always draw the Tap-to-Go target reticle when driving forward with a locked target
+  if (!reverseMode) {
+    drawTargetReticle(ctx, width, height, headingState, config);
+  }
+
   if (!perceptionResult || !config.showDebugOverlay) return;
 
   const { sectors, roiTop, roiBottom, floorModel } = perceptionResult;
@@ -160,6 +282,7 @@ class AudioCue {
         [COMMANDS.FORWARD]: 520,
         [COMMANDS.LEFT]: 660,
         [COMMANDS.RIGHT]: 740,
+        [COMMANDS.REVERSE]: 380,
         [COMMANDS.STOP]: 240,
       };
       const dur = command === COMMANDS.STOP ? 0.18 : 0.08;
@@ -274,9 +397,10 @@ export class OutputController {
     this.lastCommand = null;
   }
 
-  renderCommand(planResult, headingState, config) {
+  renderCommand(planResult, headingState, config, options = {}) {
     const cmd = planResult.command;
     const meta = COMMAND_META[cmd] || COMMAND_META[COMMANDS.STOP];
+    const reverseMode = Boolean(options.reverseMode);
 
     // Update giant HUD state
     if (this.dom.hudFrame) {
@@ -299,16 +423,20 @@ export class OutputController {
 
     // Update heading / goal pill
     if (this.dom.headingBadge && headingState) {
-      if (headingState.targetHeadingDeg !== null && headingState.targetRelativeAngleDeg !== null) {
+      if (reverseMode) {
+        this.dom.headingBadge.textContent = '🔄 מצלמת רוורס (סלפי)';
+        this.dom.headingBadge.classList.add('locked');
+      } else if (headingState.targetHeadingDeg !== null && headingState.targetRelativeAngleDeg !== null) {
         const rel = Math.round(headingState.targetRelativeAngleDeg);
         const dir = Math.abs(rel) <= 5 ? 'על הקו' : rel > 0 ? `ימינה ${rel}°` : `שמאלה ${Math.abs(rel)}°`;
-        this.dom.headingBadge.textContent = `יעד נעול: ${dir}`;
+        const prefix = headingState.targetIsFromTap ? '🎯 נקודה' : 'יעד נעול';
+        this.dom.headingBadge.textContent = `${prefix}: ${dir}`;
         this.dom.headingBadge.classList.add('locked');
       } else if (headingState.hasReading) {
-        this.dom.headingBadge.textContent = `כיוון: ${Math.round(headingState.currentHeadingDeg)}° (לא נעול)`;
+        this.dom.headingBadge.textContent = `כיוון: ${Math.round(headingState.currentHeadingDeg)}° (לחץ לבחירת יעד)`;
         this.dom.headingBadge.classList.remove('locked');
       } else {
-        this.dom.headingBadge.textContent = 'ג׳יירוסקופ: ממתין...';
+        this.dom.headingBadge.textContent = 'לחץ על המסך לבחירת יעד 🎯';
         this.dom.headingBadge.classList.remove('locked');
       }
     }
