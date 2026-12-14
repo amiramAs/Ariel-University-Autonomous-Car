@@ -1,0 +1,223 @@
+/**
+ * Navigation Planner & Command Smoother.
+ *
+ * Combines:
+ * 1. Virtual LiDAR sector clearances [0..1] from `perception.js`
+ * 2. Locked target relative angle (degrees) from `sensors.js`
+ *
+ * Produces a single, human-readable (and ESP32-ready) discrete command:
+ * FORWARD | LEFT | RIGHT | STOP
+ */
+
+import { COMMANDS } from './config.js';
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Stateless single-frame steering decision (easy to test and reason about).
+ */
+export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config) {
+  if (!sectors || sectors.length === 0) {
+    return {
+      command: COMMANDS.STOP,
+      bestSectorIndex: -1,
+      steeringAngleDeg: 0,
+      reason: 'אין נתוני מצלמה',
+      scores: [],
+    };
+  }
+
+  const n = sectors.length;
+  const centerIdx = Math.floor(n / 2);
+  const stopThr = config.stopThreshold ?? 0.22;
+  const cautionThr = config.cautionThreshold ?? 0.48;
+  const minPassable = config.minPassableClearance ?? 0.28;
+  const deadband = config.headingDeadbandDeg ?? 10;
+  const centerBonus = config.centerBonus ?? 0.08;
+
+  const centerSector = sectors[centerIdx];
+  const leftFront = sectors[Math.max(0, centerIdx - 1)];
+  const rightFront = sectors[Math.min(n - 1, centerIdx + 1)];
+
+  // Emergency STOP if the entire front corridor is blocked right in front of the bumper
+  const frontBlocked =
+    centerSector.clearance < stopThr &&
+    leftFront.clearance < stopThr &&
+    rightFront.clearance < stopThr;
+
+  if (frontBlocked) {
+    return {
+      command: COMMANDS.STOP,
+      bestSectorIndex: -1,
+      steeringAngleDeg: 0,
+      reason: 'מכשול קרוב מאוד מקדימה',
+      scores: sectors.map(() => -1),
+    };
+  }
+
+  // Determine desired heading angle relative to camera center
+  const hasGoal = targetRelativeAngleDeg !== null && targetRelativeAngleDeg !== undefined;
+  let desiredAngleDeg = 0;
+  if (hasGoal) {
+    desiredAngleDeg =
+      Math.abs(targetRelativeAngleDeg) <= deadband
+        ? 0
+        : clamp(targetRelativeAngleDeg, -60, 60);
+  }
+  const headingWeight = hasGoal ? (config.headingWeight ?? 0.55) : 0.14;
+
+  // Score each sector using neighbor-aware clearance (VFH-inspired) minus heading penalty
+  const scores = new Array(n).fill(-Infinity);
+  let bestIdx = -1;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < n; i++) {
+    const s = sectors[i];
+    if (s.clearance < minPassable) {
+      scores[i] = -Infinity;
+      continue;
+    }
+
+    const leftC = i > 0 ? sectors[i - 1].clearance : s.clearance;
+    const rightC = i < n - 1 ? sectors[i + 1].clearance : s.clearance;
+    // Prefer wide open corridors over narrow gaps next to an obstacle
+    const corridorClearance = 0.6 * s.clearance + 0.2 * leftC + 0.2 * rightC;
+
+    const angleDiffNorm = Math.abs(s.angleDeg - desiredAngleDeg) / 60;
+    const straightBias = i === centerIdx && desiredAngleDeg === 0 ? centerBonus : 0;
+
+    // Extra penalty if center is close to obstacle and we're considering going straight
+    const centerDangerPenalty =
+      i === centerIdx && centerSector.clearance < cautionThr ? 0.25 : 0;
+
+    const score = corridorClearance - angleDiffNorm * headingWeight + straightBias - centerDangerPenalty;
+    scores[i] = score;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  if (bestIdx === -1) {
+    return {
+      command: COMMANDS.STOP,
+      bestSectorIndex: -1,
+      steeringAngleDeg: 0,
+      reason: 'אין מעבר פנוי — עצור',
+      scores,
+    };
+  }
+
+  const best = sectors[bestIdx];
+  let command = COMMANDS.FORWARD;
+  let reason = 'דרך פנויה קדימה';
+
+  // If the goal is far to one side (> 55°) and the front is clear, turn toward the goal
+  if (hasGoal && Math.abs(targetRelativeAngleDeg) > 55 && bestIdx === centerIdx) {
+    command = targetRelativeAngleDeg > 0 ? COMMANDS.RIGHT : COMMANDS.LEFT;
+    reason = 'פנייה חזרה לכיוון היעד';
+  } else if (bestIdx < centerIdx && best.angleDeg < -5) {
+    command = COMMANDS.LEFT;
+    reason =
+      centerSector.clearance < cautionThr
+        ? 'עקיפת מכשול משמאל'
+        : hasGoal && desiredAngleDeg < 0
+          ? 'תיקון כיוון שמאלה ליעד'
+          : 'מעבר פנוי יותר משמאל';
+  } else if (bestIdx > centerIdx && best.angleDeg > 5) {
+    command = COMMANDS.RIGHT;
+    reason =
+      centerSector.clearance < cautionThr
+        ? 'עקיפת מכשול מימין'
+        : hasGoal && desiredAngleDeg > 0
+          ? 'תיקון כיוון ימינה ליעד'
+          : 'מעבר פנוי יותר מימין';
+  } else {
+    command = COMMANDS.FORWARD;
+    reason = hasGoal ? 'על קו היעד — קדימה' : 'דרך פנויה קדימה';
+  }
+
+  return {
+    command,
+    bestSectorIndex: bestIdx,
+    steeringAngleDeg: best.angleDeg,
+    reason,
+    scores,
+  };
+}
+
+/**
+ * Temporal command smoother using majority vote + fast emergency STOP reaction.
+ * Prevents the on-screen arrow from flickering 30 times/sec for a human RC operator.
+ */
+export class NavigationPlanner {
+  constructor(config) {
+    this.config = config;
+    this.history = [];
+    this.currentCommand = COMMANDS.STOP;
+  }
+
+  reset() {
+    this.history = [];
+    this.currentCommand = COMMANDS.STOP;
+  }
+
+  update(sectors, targetRelativeAngleDeg, config = this.config) {
+    const raw = decideNavigationFrame(sectors, targetRelativeAngleDeg, config);
+    const winSize = Math.max(1, Math.round(config.smoothingFrames ?? 7));
+    const stopFast = Math.max(1, Math.round(config.stopFastFrames ?? 2));
+
+    this.history.push(raw.command);
+    if (this.history.length > winSize) {
+      this.history.shift();
+    }
+
+    // Fast safety override: if the last `stopFast` consecutive frames say STOP, stop immediately
+    let fastStop = this.history.length >= stopFast;
+    if (fastStop) {
+      for (let i = this.history.length - stopFast; i < this.history.length; i++) {
+        if (this.history[i] !== COMMANDS.STOP) {
+          fastStop = false;
+          break;
+        }
+      }
+    }
+
+    let smoothed = this.currentCommand;
+    if (fastStop) {
+      smoothed = COMMANDS.STOP;
+    } else {
+      const counts = {
+        [COMMANDS.FORWARD]: 0,
+        [COMMANDS.LEFT]: 0,
+        [COMMANDS.RIGHT]: 0,
+        [COMMANDS.STOP]: 0,
+      };
+      for (const cmd of this.history) {
+        counts[cmd] = (counts[cmd] || 0) + 1;
+      }
+
+      // Tie-break in favor of the current command (hysteresis)
+      let bestCmd = this.currentCommand;
+      let bestCount = counts[this.currentCommand] || 0;
+      for (const [cmd, count] of Object.entries(counts)) {
+        if (count > bestCount) {
+          bestCount = count;
+          bestCmd = cmd;
+        }
+      }
+      smoothed = bestCmd;
+    }
+
+    this.currentCommand = smoothed;
+
+    return {
+      ...raw,
+      rawCommand: raw.command,
+      command: smoothed,
+    };
+  }
+}
