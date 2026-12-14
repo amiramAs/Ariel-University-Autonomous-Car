@@ -1,0 +1,194 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { DEFAULT_CONFIG, COMMANDS } from '../js/config.js';
+import { calibrateFloorFromBuffer, analyzeFloorBuffer } from '../js/perception.js';
+import {
+  computeCameraHeadingDeg,
+  computeTargetRelativeAngle,
+  wrapAngleDeg,
+} from '../js/sensors.js';
+import { decideNavigationFrame, NavigationPlanner } from '../js/planner.js';
+
+function createBuffer(width, height, r, g, b) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    data[i * 4] = r;
+    data[i * 4 + 1] = g;
+    data[i * 4 + 2] = b;
+    data[i * 4 + 3] = 255;
+  }
+  return data;
+}
+
+function drawRect(data, width, height, x0, y0, x1, y1, r, g, b) {
+  for (let y = Math.max(0, y0); y < Math.min(height, y1); y++) {
+    for (let x = Math.max(0, x0); x < Math.min(width, x1); x++) {
+      const idx = (y * width + x) * 4;
+      data[idx] = r;
+      data[idx + 1] = g;
+      data[idx + 2] = b;
+    }
+  }
+}
+
+test('Perception: uniform floor gives 100% clearance across all sectors', () => {
+  const w = 160;
+  const h = 120;
+  const buf = createBuffer(w, h, 195, 192, 186); // Warm-gray lab floor
+  const floor = calibrateFloorFromBuffer(buf, w, h);
+  const res = analyzeFloorBuffer(buf, w, h, floor, DEFAULT_CONFIG);
+
+  assert.equal(res.sectors.length, DEFAULT_CONFIG.sectorCount);
+  for (const s of res.sectors) {
+    assert.ok(s.clearance > 0.95, `Expected clear floor, got ${s.clearance}`);
+    assert.equal(s.hitDetected, false);
+  }
+});
+
+test('Perception: thin 1px tile grout line is ignored (no false obstacle)', () => {
+  const w = 160;
+  const h = 120;
+  const buf = createBuffer(w, h, 195, 192, 186);
+  // Draw a thin horizontal tile seam across the middle of the ROI
+  drawRect(buf, w, h, 0, 88, w, 89, 80, 80, 80);
+
+  const floor = calibrateFloorFromBuffer(buf, w, h);
+  const res = analyzeFloorBuffer(buf, w, h, floor, DEFAULT_CONFIG);
+
+  for (const s of res.sectors) {
+    assert.ok(s.clearance > 0.9, `Tile seam should be ignored, got clearance=${s.clearance}`);
+  }
+});
+
+test('Perception: dark obstacle in center blocks center ray while sides stay clear', () => {
+  const w = 160;
+  const h = 120;
+  const buf = createBuffer(w, h, 195, 192, 186);
+  // Draw dark backpack in center from y=65..95
+  drawRect(buf, w, h, 64, 65, 96, 95, 25, 30, 40);
+
+  const floor = calibrateFloorFromBuffer(buf, w, h);
+  const res = analyzeFloorBuffer(buf, w, h, floor, DEFAULT_CONFIG);
+
+  const center = res.sectors[Math.floor(res.sectors.length / 2)];
+  const farLeft = res.sectors[0];
+  const farRight = res.sectors[res.sectors.length - 1];
+
+  assert.equal(center.hitDetected, true);
+  assert.ok(center.clearance < 0.4, `Expected blocked center, got ${center.clearance}`);
+  assert.ok(farLeft.clearance > 0.9, `Expected clear left, got ${farLeft.clearance}`);
+  assert.ok(farRight.clearance > 0.9, `Expected clear right, got ${farRight.clearance}`);
+});
+
+test('Sensors: upright phone heading avoids gimbal-lock jump across vertical (beta 70° -> 100°)', () => {
+  const hTiltDown = computeCameraHeadingDeg(0, 70, 0);
+  const hVertical = computeCameraHeadingDeg(0, 90, 0);
+  const hTiltUp = computeCameraHeadingDeg(0, 100, 0);
+
+  assert.ok(Math.abs(wrapAngleDeg(hTiltDown - 0)) < 1e-6);
+  assert.ok(Math.abs(wrapAngleDeg(hVertical - 0)) < 1e-6);
+  assert.ok(Math.abs(wrapAngleDeg(hTiltUp - 0)) < 1e-6);
+
+  // Turning 90° clockwise (alpha = 270° in W3C CCW convention) => heading 90° East
+  const hEast = computeCameraHeadingDeg(270, 72, 0);
+  assert.ok(Math.abs(wrapAngleDeg(hEast - 90)) < 1e-6);
+});
+
+test('Sensors: target relative angle sign matches left (-) / right (+) steering', () => {
+  // Target = 0°, car turned right to 30° => must steer LEFT (-30°)
+  assert.equal(computeTargetRelativeAngle(0, 30), -30);
+  // Target = 10°, car turned left to 350° => must steer RIGHT (+20°)
+  assert.equal(computeTargetRelativeAngle(10, 350), 20);
+});
+
+test('Planner: goes FORWARD when path is open and aligned with goal', () => {
+  const sectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: 1.0,
+    hitDetected: false,
+  }));
+
+  const decision = decideNavigationFrame(sectors, 4, DEFAULT_CONFIG);
+  assert.equal(decision.command, COMMANDS.FORWARD);
+});
+
+test('Planner: steers back toward locked target heading after avoiding obstacle', () => {
+  const sectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: 1.0,
+    hitDetected: false,
+  }));
+
+  // Target is 28° to the LEFT -> should steer LEFT
+  const leftTurn = decideNavigationFrame(sectors, -28, DEFAULT_CONFIG);
+  assert.equal(leftTurn.command, COMMANDS.LEFT);
+
+  // Target is 32° to the RIGHT -> should steer RIGHT
+  const rightTurn = decideNavigationFrame(sectors, 32, DEFAULT_CONFIG);
+  assert.equal(rightTurn.command, COMMANDS.RIGHT);
+});
+
+test('Planner: steers around obstacle on the left by turning RIGHT', () => {
+  const clearances = [0.15, 0.2, 0.25, 0.35, 0.9, 0.95, 1.0];
+  const sectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: clearances[index],
+    hitDetected: clearances[index] < 0.9,
+  }));
+
+  const decision = decideNavigationFrame(sectors, 0, DEFAULT_CONFIG);
+  assert.equal(decision.command, COMMANDS.RIGHT);
+});
+
+test('Planner: issues immediate STOP when front corridor is blocked close to bumper', () => {
+  const clearances = [0.5, 0.4, 0.1, 0.12, 0.15, 0.4, 0.5];
+  const sectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: clearances[index],
+    hitDetected: true,
+  }));
+
+  const decision = decideNavigationFrame(sectors, 0, DEFAULT_CONFIG);
+  assert.equal(decision.command, COMMANDS.STOP);
+});
+
+test('Planner smoothing: ignores a single noisy frame but reacts quickly to consecutive STOPs', () => {
+  const planner = new NavigationPlanner({
+    ...DEFAULT_CONFIG,
+    smoothingFrames: 5,
+    stopFastFrames: 2,
+  });
+
+  const clearSectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: 1.0,
+    hitDetected: false,
+  }));
+  const blockedSectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: 0.1,
+    hitDetected: true,
+  }));
+
+  // 5 clear frames -> FORWARD
+  let out;
+  for (let i = 0; i < 5; i++) {
+    out = planner.update(clearSectors, 0);
+  }
+  assert.equal(out.command, COMMANDS.FORWARD);
+
+  // Single noisy STOP frame -> stays FORWARD (no flicker!)
+  out = planner.update(blockedSectors, 0);
+  assert.equal(out.command, COMMANDS.FORWARD);
+
+  // Second consecutive STOP frame -> immediate STOP for safety!
+  out = planner.update(blockedSectors, 0);
+  assert.equal(out.command, COMMANDS.STOP);
+});
