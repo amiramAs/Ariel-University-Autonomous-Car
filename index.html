@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>רכב אוטונומי — דמו ניווט ומכשולים</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="hudFrame" class="hud-frame" data-command="STOP">
+    <!-- Hidden raw video element (drawn pixel-aligned onto stageCanvas) -->
+    <video id="cameraVideo" playsinline autoplay muted hidden></video>
+
+    <!-- Main display canvas (camera or simulator) + Virtual LiDAR overlay -->
+    <canvas id="stageCanvas" class="stage-canvas"></canvas>
+    <canvas id="overlayCanvas" class="overlay-canvas"></canvas>
+
+    <!-- Top Status Bar -->
+    <header class="top-bar">
+      <div class="status-pills">
+        <span id="headingBadge" class="pill">ג׳יירוסקופ: ממתין...</span>
+        <span id="floorSwatchPill" class="pill swatch-pill" title="צבע הרצפה המכויל">
+          <span id="floorSwatch" class="floor-swatch"></span>
+          <span id="fpsBadge">0 FPS</span>
+        </span>
+      </div>
+      <button id="settingsBtn" class="icon-btn" aria-label="הגדרות" title="הגדרות וכיול">⚙️</button>
+    </header>
+
+    <!-- Giant Operator Command HUD (upper half, clear of floor ROI) -->
+    <main class="command-hud" aria-live="polite">
+      <div class="command-card">
+        <div id="arrowIcon" class="arrow-icon" data-command="STOP">
+          <!-- Forward / Left / Right Arrow -->
+          <svg class="svg-arrow" viewBox="0 0 100 100" aria-hidden="true">
+            <path d="M50 12 L84 48 H64 V88 H36 V48 H16 Z" fill="currentColor" />
+          </svg>
+          <!-- Stop Sign -->
+          <svg class="svg-stop" viewBox="0 0 100 100" aria-hidden="true">
+            <polygon points="31,10 69,10 90,31 90,69 69,90 31,90 10,69 10,31" fill="currentColor" />
+            <rect x="26" y="43" width="48" height="14" rx="5" fill="#0b0f17" />
+          </svg>
+        </div>
+        <div class="command-text">
+          <div id="commandLabel" class="command-label">מוכן</div>
+          <div id="commandReason" class="command-reason">הפעל מצלמה או סימולציה להתחלה</div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Toast notification -->
+    <div id="toast" class="toast" role="status"></div>
+
+    <!-- Simulation quick controls bar (shown only in simulation mode) -->
+    <div id="simBar" class="sim-bar hidden">
+      <div class="sim-bar-row">
+        <label for="simHeadingSlider">כיוון הרכב: <strong id="simHeadingVal">0°</strong></label>
+        <input id="simHeadingSlider" type="range" min="-90" max="90" value="0" />
+      </div>
+      <div class="sim-bar-actions">
+        <button id="simScenarioCenter" class="chip-btn">מכשול באמצע</button>
+        <button id="simScenarioLeft" class="chip-btn">מכשול משמאל</button>
+        <button id="simScenarioBlocked" class="chip-btn">מבוי סתום</button>
+        <button id="simScenarioClear" class="chip-btn">דרך פנויה</button>
+      </div>
+    </div>
+
+    <!-- Bottom Thumb Controls -->
+    <footer class="bottom-dock">
+      <button id="lockHeadingBtn" class="dock-btn primary">🎯 נעל יעד</button>
+      <button id="calibrateBtn" class="dock-btn">🟫 כייל רצפה</button>
+      <button id="pauseBtn" class="dock-btn">⏸️ השהה</button>
+    </footer>
+
+    <!-- Start / Mode Selection Overlay -->
+    <section id="startOverlay" class="start-overlay">
+      <div class="start-card">
+        <h1>🚗 רכב אוטונומי — דמו</h1>
+        <p class="subtitle">
+          הימנעות ממכשולים בחדר (שיטה ב׳ — LiDAR מדומה על הרצפה) + נעילת כיוון יעד עם הג׳יירוסקופ.
+        </p>
+        <ul class="tips-list">
+          <li>התקן את הטלפון על הקשת הקדמית בהטיה קלה למטה (~25°).</li>
+          <li>הפנה את הרכב לכיוון היעד ולחץ <strong>"נעל יעד"</strong>.</li>
+          <li>בכל רגע אפשר ללחוץ על הרצפה במסך כדי לכייל מחדש לתאורה.</li>
+        </ul>
+        <div class="start-actions">
+          <button id="startCameraBtn" class="big-btn primary">📷 הפעל מצלמה אחורית</button>
+          <button id="startSimBtn" class="big-btn secondary">🧪 מצב סימולציה (לבדיקה)</button>
+        </div>
+        <p id="startError" class="error-text hidden"></p>
+      </div>
+    </section>
+
+    <!-- Collapsible Settings Drawer -->
+    <aside id="settingsDrawer" class="settings-drawer hidden" aria-label="הגדרות">
+      <div class="drawer-header">
+        <h2>⚙️ הגדרות וכיול</h2>
+        <button id="closeSettingsBtn" class="icon-btn" aria-label="סגור">✕</button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="setting-group">
+          <h3>תצוגה וצליל</h3>
+          <label class="toggle-row">
+            <span>הצג קרני LiDAR מדומה</span>
+            <input id="optDebugOverlay" type="checkbox" checked />
+          </label>
+          <label class="toggle-row">
+            <span>צלילי התראה בשינוי כיוון</span>
+            <input id="optSound" type="checkbox" />
+          </label>
+          <label class="toggle-row">
+            <span>מסך מלא</span>
+            <button id="fullscreenBtn" class="small-btn">החלף</button>
+          </label>
+          <label class="toggle-row">
+            <span>מעבר מקור וידאו</span>
+            <button id="switchModeBtn" class="small-btn">עבור לסימולציה</button>
+          </label>
+        </div>
+
+        <div class="setting-group">
+          <h3>זיהוי רצפה ומכשולים</h3>
+          <label class="slider-row">
+            <span>רגישות צבע רצפה: <strong id="valChroma">22</strong></span>
+            <input id="optChroma" type="range" min="8" max="55" step="1" />
+          </label>
+          <label class="slider-row">
+            <span>סבילות לצל / תאורה: <strong id="valLuma">42</strong></span>
+            <input id="optLuma" type="range" min="15" max="90" step="1" />
+          </label>
+          <label class="slider-row">
+            <span>רגישות קצוות (מכשול אפור): <strong id="valEdge">38</strong></span>
+            <input id="optEdge" type="range" min="15" max="80" step="1" />
+          </label>
+          <label class="slider-row">
+            <span>מספר קרניים (גזרות): <strong id="valSectors">7</strong></span>
+            <input id="optSectors" type="range" min="5" max="9" step="2" />
+          </label>
+        </div>
+
+        <div class="setting-group">
+          <h3>ניווט והחלקה</h3>
+          <label class="slider-row">
+            <span>סף עצירת חירום: <strong id="valStop">22%</strong></span>
+            <input id="optStop" type="range" min="10" max="45" step="1" />
+          </label>
+          <label class="slider-row">
+            <span>משקל חזרה ליעד (ג׳יירו): <strong id="valHeading">55%</strong></span>
+            <input id="optHeading" type="range" min="0" max="100" step="5" />
+          </label>
+          <label class="slider-row">
+            <span>החלקת פקודות (פריימים): <strong id="valSmooth">7</strong></span>
+            <input id="optSmooth" type="range" min="1" max="15" step="1" />
+          </label>
+        </div>
+
+        <div class="setting-group">
+          <h3>שלב ב׳ — חיבור ESP32 (Bluetooth)</h3>
+          <p class="hint-text">
+            שולח פקודות <code>F / L / R / S</code> דרך Nordic UART BLE (נתמך ב-Chrome באנדרואיד).
+          </p>
+          <button id="connectBleBtn" class="big-btn secondary">📡 חבר ESP32</button>
+          <p id="bleStatus" class="hint-text">לא מחובר (מצב דמו למפעיל)</p>
+        </div>
+
+        <div class="setting-group">
+          <button id="resetConfigBtn" class="big-btn danger">↺ אפס הגדרות לברירת מחדל</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
