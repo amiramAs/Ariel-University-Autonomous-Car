@@ -1,0 +1,11 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+
+# Local certs / env
+*.pem
+*.key
+.env
