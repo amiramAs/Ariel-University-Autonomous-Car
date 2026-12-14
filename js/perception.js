@@ -283,9 +283,9 @@ export class FloorPerception {
   }
 
   /**
-   * Processes a video element or canvas source and returns sector clearances.
+   * Processes a video element or canvas source (optionally cropped to `sourceRect`) and returns sector clearances.
    */
-  processFrame(source, config = this.config) {
+  processFrame(source, config = this.config, sourceRect = null) {
     const w = config.processWidth || 160;
     const h = config.processHeight || 120;
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -293,7 +293,21 @@ export class FloorPerception {
       this.canvas.height = h;
     }
 
-    this.ctx.drawImage(source, 0, 0, w, h);
+    if (sourceRect) {
+      this.ctx.drawImage(
+        source,
+        sourceRect.dx,
+        sourceRect.dy,
+        sourceRect.dw,
+        sourceRect.dh,
+        0,
+        0,
+        w,
+        h
+      );
+    } else {
+      this.ctx.drawImage(source, 0, 0, w, h);
+    }
     const imageData = this.ctx.getImageData(0, 0, w, h);
     this.lastImageData = imageData;
 

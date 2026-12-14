@@ -9,24 +9,25 @@ import { COMMANDS, COMMAND_META } from './config.js';
 import { projectTargetToScreenX } from './sensors.js';
 
 /**
- * Draws the Tap-to-Go AR target reticle (or off-screen edge arrow) on the overlay canvas.
+ * Draws the Tap-to-Go AR target reticle (or off-screen edge arrow) inside `viewRect`.
  */
-function drawTargetReticle(ctx, width, height, headingState, config) {
+function drawTargetReticle(ctx, viewRect, headingState, config) {
   if (!headingState || headingState.targetHeadingDeg === null) return;
   const relDeg = headingState.targetRelativeAngleDeg;
   if (relDeg === null || relDeg === undefined) return;
 
+  const { dx, dy, dw, dh } = viewRect;
   const fovDeg = config.cameraFovDeg || 68;
   const normX = projectTargetToScreenX(relDeg, fovDeg);
   const normY = headingState.targetNormY ?? 0.44;
-  const cy = Math.max(height * 0.22, Math.min(height * 0.78, normY * height));
+  const cy = dy + Math.max(0.16, Math.min(0.84, normY)) * dh;
 
   ctx.save();
 
   // Off-screen indicator on left or right edge
   if (normX < 0.06 || normX > 0.94) {
     const isRight = normX > 0.94;
-    const edgeX = isRight ? width - 16 : 16;
+    const edgeX = isRight ? dx + dw - 14 : dx + 14;
     const label = isRight
       ? `🎯 ${Math.round(Math.abs(relDeg))}° ▶`
       : `◀ ${Math.round(Math.abs(relDeg))}° 🎯`;
@@ -56,7 +57,7 @@ function drawTargetReticle(ctx, width, height, headingState, config) {
   }
 
   // On-screen AR target crosshair
-  const cx = normX * width;
+  const cx = dx + normX * dw;
   const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.1;
 
   // Vertical guide line down toward the floor ROI
@@ -65,7 +66,7 @@ function drawTargetReticle(ctx, width, height, headingState, config) {
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(cx, cy + 20);
-  ctx.lineTo(cx, height * (config.roiBottom ?? 0.96));
+  ctx.lineTo(cx, dy + dh * (config.roiBottom ?? 0.96));
   ctx.stroke();
   ctx.setLineDash([]);
 
@@ -114,7 +115,8 @@ function drawTargetReticle(ctx, width, height, headingState, config) {
 }
 
 /**
- * Draws the Virtual LiDAR overlay directly onto the display canvas.
+ * Draws the Virtual LiDAR overlay aligned exactly to `viewRect` ({ dx, dy, dw, dh })
+ * so full uncropped camera frames match pixel-for-pixel.
  */
 export function drawPerceptionOverlay(
   ctx,
@@ -128,17 +130,19 @@ export function drawPerceptionOverlay(
 ) {
   ctx.clearRect(0, 0, width, height);
   const reverseMode = Boolean(options.reverseMode);
+  const viewRect = options.viewRect || { dx: 0, dy: 0, dw: width, dh: height };
+  const { dx, dy, dw, dh } = viewRect;
 
   // Always draw the Tap-to-Go target reticle when driving forward with a locked target
   if (!reverseMode) {
-    drawTargetReticle(ctx, width, height, headingState, config);
+    drawTargetReticle(ctx, viewRect, headingState, config);
   }
 
   if (!perceptionResult || !config.showDebugOverlay) return;
 
   const { sectors, roiTop, roiBottom, floorModel } = perceptionResult;
-  const topY = roiTop * height;
-  const bottomY = roiBottom * height;
+  const topY = dy + roiTop * dh;
+  const bottomY = dy + roiBottom * dh;
   const roiH = bottomY - topY;
 
   // 1. Subtle horizon & danger-threshold lines
@@ -149,16 +153,16 @@ export function drawPerceptionOverlay(
   // Horizon (top of ROI)
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
   ctx.beginPath();
-  ctx.moveTo(0, topY);
-  ctx.lineTo(width, topY);
+  ctx.moveTo(dx, topY);
+  ctx.lineTo(dx + dw, topY);
   ctx.stroke();
 
   // Emergency STOP threshold line
   const stopLineY = bottomY - (config.stopThreshold ?? 0.22) * roiH;
   ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
   ctx.beginPath();
-  ctx.moveTo(width * 0.1, stopLineY);
-  ctx.lineTo(width * 0.9, stopLineY);
+  ctx.moveTo(dx + dw * 0.1, stopLineY);
+  ctx.lineTo(dx + dw * 0.9, stopLineY);
   ctx.stroke();
   ctx.restore();
 
@@ -166,13 +170,13 @@ export function drawPerceptionOverlay(
   if (floorModel && floorModel.patch) {
     const p = floorModel.patch;
     ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 1.8;
     ctx.strokeRect(
-      p.x0 * width,
-      p.y0 * height,
-      (p.x1 - p.x0) * width,
-      (p.y1 - p.y0) * height
+      dx + p.x0 * dw,
+      dy + p.y0 * dh,
+      (p.x1 - p.x0) * dw,
+      (p.y1 - p.y0) * dh
     );
     ctx.restore();
   }
@@ -181,12 +185,12 @@ export function drawPerceptionOverlay(
   if (sectors.length >= 2) {
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(sectors[0].normX * width, sectors[0].startNormY * height);
+    ctx.moveTo(dx + sectors[0].normX * dw, dy + sectors[0].startNormY * dh);
     for (const s of sectors) {
-      ctx.lineTo(s.normX * width, s.hitNormY * height);
+      ctx.lineTo(dx + s.normX * dw, dy + s.hitNormY * dh);
     }
     const last = sectors[sectors.length - 1];
-    ctx.lineTo(last.normX * width, last.startNormY * height);
+    ctx.lineTo(dx + last.normX * dw, dy + last.startNormY * dh);
     ctx.closePath();
     ctx.fillStyle = 'rgba(34, 197, 94, 0.14)';
     ctx.fill();
@@ -195,12 +199,12 @@ export function drawPerceptionOverlay(
 
   // 4. Draw each Virtual LiDAR ray
   const bestIdx = planResult ? planResult.bestSectorIndex : -1;
-  const barWidth = Math.max(8, Math.min(20, (width * 0.6) / (sectors.length * 2.5)));
+  const barWidth = Math.max(8, Math.min(20, (dw * 0.6) / (sectors.length * 2.5)));
 
   for (const s of sectors) {
-    const x = s.normX * width;
-    const yStart = s.startNormY * height;
-    const yEnd = s.hitNormY * height;
+    const x = dx + s.normX * dw;
+    const yStart = dy + s.startNormY * dh;
+    const yEnd = dy + s.hitNormY * dh;
     const isChosen = s.index === bestIdx;
 
     let color = '#22c55e'; // Clear

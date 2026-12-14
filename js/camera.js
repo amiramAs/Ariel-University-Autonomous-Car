@@ -41,6 +41,8 @@ export class CameraManager {
     this.frontDevices = [];
     this.supportsZoomUltrawide = false;
     this.zoomMin = 1.0;
+    this.zoomMax = 1.0;
+    this.zoomReported = false;
     this.estimatedFovDeg = CAMERA_FOV.REAR_NORMAL;
   }
 
@@ -85,19 +87,24 @@ export class CameraManager {
   async startRear({ preferUltrawide = false, deviceId = null } = {}) {
     this.mode = 'rear';
 
-    const videoConstraint = deviceId
+    const baseConstraint = deviceId
       ? {
           deviceId: { exact: deviceId },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 800 },
+          height: { ideal: 600 },
         }
       : {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 800 },
+          height: { ideal: 600 },
         };
 
-    await this._openStream(videoConstraint);
+    // Request `zoom: true` (PTZ capability) so Chrome on Android exposes full zoom range (incl. < 1.0 if supported)
+    try {
+      await this._openStream({ ...baseConstraint, zoom: true });
+    } catch {
+      await this._openStream(baseConstraint);
+    }
     await this.refreshDevices();
 
     const activeTrack = this._getVideoTrack();
@@ -208,7 +215,9 @@ export class CameraManager {
     this.estimatedFovDeg = CAMERA_FOV.REAR_NORMAL;
     return {
       ...this.getStatus(),
-      warning: enable ? 'הדפדפן לא חשף עדשה רחבה נפרדת במכשיר זה' : null,
+      warning: enable
+        ? `Chrome בפיקסל נועל את הזום ל-${this.zoomMin}x (מגבלת אנדרואיד בדפדפן). טיפ: סובב את הטלפון לרוחב לשדה ראייה מרבי`
+        : null,
     };
   }
 
@@ -269,12 +278,18 @@ export class CameraManager {
   _inspectTrackCapabilities(track) {
     this.supportsZoomUltrawide = false;
     this.zoomMin = 1.0;
+    this.zoomMax = 1.0;
+    this.zoomReported = false;
     if (!track || typeof track.getCapabilities !== 'function') return;
     try {
       const caps = track.getCapabilities();
-      if (caps && caps.zoom && typeof caps.zoom.min === 'number' && caps.zoom.min < 0.95) {
-        this.supportsZoomUltrawide = true;
-        this.zoomMin = caps.zoom.min;
+      if (caps && caps.zoom && typeof caps.zoom.min === 'number') {
+        this.zoomReported = true;
+        this.zoomMin = Number(caps.zoom.min.toFixed(2));
+        this.zoomMax = Number((caps.zoom.max ?? 1).toFixed(2));
+        if (caps.zoom.min < 0.95) {
+          this.supportsZoomUltrawide = true;
+        }
       }
     } catch {
       // Ignore capability inspection failures
@@ -283,6 +298,13 @@ export class CameraManager {
 
   hasUltrawideOption() {
     return this.supportsZoomUltrawide || this.rearDevices.length > 1;
+  }
+
+  getDiagnosticsText() {
+    const zoomStr = this.zoomReported
+      ? `זום מדווח: ${this.zoomMin}x–${this.zoomMax}x`
+      : 'זום לא מדווח ע"י הדפדפן';
+    return `מצלמות אחוריות שזוהו: ${this.rearDevices.length} | ${zoomStr}`;
   }
 
   getStatus() {
@@ -294,6 +316,9 @@ export class CameraManager {
       currentDeviceId: this.currentDeviceId,
       currentLabel: this.currentLabel,
       rearDevices: this.rearDevices,
+      zoomMin: this.zoomMin,
+      zoomMax: this.zoomMax,
+      zoomReported: this.zoomReported,
       estimatedFovDeg: this.estimatedFovDeg,
     };
   }

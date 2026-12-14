@@ -55,6 +55,7 @@ const dom = {
   simScenarioClear: document.getElementById('simScenarioClear'),
   // Settings inputs
   optRearLens: document.getElementById('optRearLens'),
+  cameraDiagText: document.getElementById('cameraDiagText'),
   optFov: document.getElementById('optFov'),
   valFov: document.getElementById('valFov'),
   optDebugOverlay: document.getElementById('optDebugOverlay'),
@@ -108,6 +109,7 @@ let lastFrameTime = performance.now();
 let fpsEma = 30;
 let toastTimer = null;
 let stuckStopSince = null;
+let activeViewRect = { dx: 0, dy: 0, dw: 1, dh: 1 };
 
 function showToast(msg, durationMs = 2200) {
   dom.toast.textContent = msg;
@@ -132,37 +134,51 @@ function resizeCanvases() {
 }
 
 /**
- * Draws source (video or simCanvas) to stageCanvas with exact center-crop ("cover"),
- * optionally mirrored horizontally for natural selfie reverse-camera orientation.
+ * Draws the FULL uncropped source frame ("contain") onto stageCanvas so we NEVER chop off
+ * the left/right edges of the camera in portrait mode (preserving ~2.5x wider FOV on phones!).
+ * Returns the exact destination rect `{ dx, dy, dw, dh }` used for pixel-aligned overlay & taps.
  */
-function drawCoverFrame(source, srcW, srcH, mirrorX = false) {
+function drawContainFrame(source, srcW, srcH, mirrorX = false) {
   const dstW = dom.stageCanvas.width;
   const dstH = dom.stageCanvas.height;
-  if (!srcW || !srcH || !dstW || !dstH) return false;
+  if (!srcW || !srcH || !dstW || !dstH) return null;
 
   const srcAspect = srcW / srcH;
   const dstAspect = dstW / dstH;
-  let sx = 0;
-  let sy = 0;
-  let sw = srcW;
-  let sh = srcH;
+  let dw = dstW;
+  let dh = dstH;
+  let dx = 0;
+  let dy = 0;
 
   if (srcAspect > dstAspect) {
-    sw = srcH * dstAspect;
-    sx = (srcW - sw) / 2;
+    // Source is wider than screen (e.g. 4:3 camera on portrait phone): fit full width!
+    dw = dstW;
+    dh = dstW / srcAspect;
+    dx = 0;
+    // Place slightly below the top HUD card so the HUD doesn't block the horizon
+    dy = Math.max(0, (dstH - dh) * 0.56);
   } else {
-    sh = srcW / dstAspect;
-    sy = (srcH - sh) / 2;
+    dh = dstH;
+    dw = dstH * srcAspect;
+    dx = (dstW - dw) / 2;
+    dy = 0;
   }
+
+  stageCtx.fillStyle = '#0b0f17';
+  stageCtx.fillRect(0, 0, dstW, dstH);
 
   stageCtx.save();
   if (mirrorX) {
-    stageCtx.translate(dstW, 0);
+    stageCtx.translate(dx + dw, dy);
     stageCtx.scale(-1, 1);
+    stageCtx.drawImage(source, 0, 0, srcW, srcH, 0, 0, dw, dh);
+  } else {
+    stageCtx.drawImage(source, 0, 0, srcW, srcH, dx, dy, dw, dh);
   }
-  stageCtx.drawImage(source, sx, sy, sw, sh, 0, 0, dstW, dstH);
   stageCtx.restore();
-  return true;
+
+  activeViewRect = { dx, dy, dw, dh };
+  return activeViewRect;
 }
 
 async function requestWakeLock() {
@@ -178,6 +194,11 @@ async function requestWakeLock() {
 function populateRearLensSelector() {
   const sel = dom.optRearLens;
   sel.innerHTML = '';
+  if (dom.cameraDiagText) {
+    dom.cameraDiagText.textContent = config.simulationMode
+      ? 'מצב סימולציה פעיל'
+      : camera.getDiagnosticsText();
+  }
   if (camera.rearDevices.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
@@ -359,13 +380,13 @@ function startLoop() {
 
     resizeCanvases();
 
-    let drawn = false;
+    let viewRect = null;
     if (config.simulationMode) {
       const simCanvas = simulator.render(dtMs / 1000, { reverseMode });
-      drawn = drawCoverFrame(simCanvas, simCanvas.width, simCanvas.height, false);
+      viewRect = drawContainFrame(simCanvas, simCanvas.width, simCanvas.height, false);
     } else if (dom.video.readyState >= 2) {
       // Mirror horizontally when using selfie camera so Left/Right match natural rearview
-      drawn = drawCoverFrame(
+      viewRect = drawContainFrame(
         dom.video,
         dom.video.videoWidth,
         dom.video.videoHeight,
@@ -373,10 +394,10 @@ function startLoop() {
       );
     }
 
-    if (!drawn) return;
+    if (!viewRect) return;
 
-    // 1. Perception (Method B Virtual LiDAR)
-    const perceptionResult = perception.processFrame(dom.stageCanvas, config);
+    // 1. Perception (Method B Virtual LiDAR — operates strictly on the uncropped camera region!)
+    const perceptionResult = perception.processFrame(dom.stageCanvas, config, viewRect);
 
     if (perceptionResult.floorModel && perceptionResult.floorModel.sampleRgb) {
       const [r, g, b] = perceptionResult.floorModel.sampleRgb;
@@ -412,7 +433,7 @@ function startLoop() {
       planResult,
       config,
       headingState,
-      { reverseMode }
+      { reverseMode, viewRect }
     );
     output.renderCommand(planResult, headingState, config, { reverseMode });
   };
@@ -504,8 +525,12 @@ dom.overlayCanvas.addEventListener('click', async (e) => {
   }
 
   const rect = dom.overlayCanvas.getBoundingClientRect();
-  const nx = (e.clientX - rect.left) / rect.width;
-  const ny = (e.clientY - rect.top) / rect.height;
+  const canvasX = ((e.clientX - rect.left) / rect.width) * dom.overlayCanvas.width;
+  const canvasY = ((e.clientY - rect.top) / rect.height) * dom.overlayCanvas.height;
+
+  // Map tap into the exact active uncropped camera viewRect
+  const nx = Math.max(0, Math.min(1, (canvasX - activeViewRect.dx) / activeViewRect.dw));
+  const ny = Math.max(0, Math.min(1, (canvasY - activeViewRect.dy) / activeViewRect.dh));
 
   const offsetDeg = computeTapAngleOffsetDeg(nx, config.cameraFovDeg || 68);
   sensors.lockTargetWithOffset(offsetDeg, ny, true);
