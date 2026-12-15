@@ -33,9 +33,9 @@
       </div>
     </header>
 
-    <!-- Giant Operator Command HUD (upper half, clear of floor ROI) -->
+    <!-- Giant Operator Command HUD -->
     <main class="command-hud" aria-live="polite">
-      <div class="command-card">
+      <div id="commandCard" class="command-card">
         <div id="arrowIcon" class="arrow-icon" data-command="STOP">
           <!-- Forward / Left / Right Arrow -->
           <svg class="svg-arrow" viewBox="0 0 100 100" aria-hidden="true">
@@ -195,6 +195,14 @@
 
         <div class="setting-group">
           <h3>ניווט והחלקה</h3>
+          <label class="toggle-row">
+            <span>רוחב מעבר לרכב</span>
+            <select id="optVehicleWidth" class="lens-select">
+              <option value="0">צר (ללא ניפוח)</option>
+              <option value="1">ג׳יפ — מומלץ (3 גזרות)</option>
+              <option value="2">רחב מאוד (5 גזרות)</option>
+            </select>
+          </label>
           <label class="slider-row">
             <span>סף עצירת חירום: <strong id="valStop">22%</strong></span>
             <input id="optStop" type="range" min="10" max="45" step="1" />

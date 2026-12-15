@@ -145,29 +145,59 @@ function drawTargetReticle(ctx, viewRect, headingState, trackerState, config) {
 }
 
 /**
- * Draws the colorized AI Depth Anything V2 Heatmap Picture-in-Picture in the corner of `viewRect`.
+ * Draws the colorized AI Depth Anything V2 Heatmap Picture-in-Picture cleanly without
+ * overlapping the Command HUD:
+ * - Landscape: tucked into the left black panel (below the top-left buttons).
+ * - Portrait: positioned neatly BELOW the Command Card on the left side.
  */
-function drawDepthPip(ctx, viewRect, depthPipCanvas, depthState) {
+function drawDepthPip(ctx, canvasW, canvasH, viewRect, depthPipCanvas, depthState, safeTopPx = 0) {
   if (!depthPipCanvas || !depthState || depthState.status !== 'ready') return;
-  const { dx, dy, dw, dh } = viewRect;
-  const pipW = Math.max(96, Math.min(156, Math.round(dw * 0.27)));
-  const pipH = Math.round(pipW * (depthPipCanvas.height / Math.max(1, depthPipCanvas.width)));
-  const margin = 10;
-  const x = dx + margin;
-  const y = dy + margin;
+  const { dx, dy, dw } = viewRect;
+  const isLandscape = canvasW > canvasH;
+  const aspect = depthPipCanvas.height / Math.max(1, depthPipCanvas.width);
+  const pad = Math.round(Math.min(canvasW, canvasH) * 0.025);
+
+  let pipW;
+  let pipH;
+  let x;
+  let y;
+
+  if (isLandscape && dx >= canvasW * 0.14) {
+    // Dedicated left black margin in landscape!
+    const availW = Math.max(84, dx - pad * 2);
+    pipW = Math.min(availW, Math.round(canvasW * 0.2));
+    pipH = Math.round(pipW * aspect);
+    x = Math.round((dx - pipW) / 2);
+    y = Math.max(
+      Math.round(canvasH * 0.24),
+      Math.round((canvasH - pipH - 26) * 0.46)
+    );
+  } else if (isLandscape) {
+    // Full-width landscape video -> top-left below the settings/AI buttons
+    pipW = Math.max(100, Math.min(180, Math.round(dw * 0.2)));
+    pipH = Math.round(pipW * aspect);
+    x = dx + pad;
+    y = Math.max(dy + pad, Math.round(canvasH * 0.2));
+  } else {
+    // Portrait -> cleanly BELOW the Command Card so it is never hidden behind the arrow box!
+    pipW = Math.max(100, Math.min(180, Math.round(dw * 0.27)));
+    pipH = Math.round(pipW * aspect);
+    x = dx + pad;
+    y = Math.max(dy + pad, Math.round(safeTopPx + pad));
+  }
 
   ctx.save();
-  ctx.fillStyle = 'rgba(11, 15, 23, 0.82)';
-  ctx.strokeStyle = 'rgba(249, 142, 9, 0.85)';
+  ctx.fillStyle = 'rgba(11, 15, 23, 0.86)';
+  ctx.strokeStyle = 'rgba(249, 142, 9, 0.9)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.roundRect(x - 2, y - 2, pipW + 4, pipH + 22, 10);
+  ctx.roundRect(x - 3, y - 3, pipW + 6, pipH + 24, 10);
   ctx.fill();
   ctx.stroke();
 
   ctx.drawImage(depthPipCanvas, x, y, pipW, pipH);
 
-  ctx.font = '700 11px system-ui, sans-serif';
+  ctx.font = `700 ${Math.max(11, Math.round(pipW * 0.095))}px system-ui, sans-serif`;
   ctx.fillStyle = '#fde68a';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
@@ -196,11 +226,12 @@ export function drawPerceptionOverlay(
   const trackerState = options.trackerState || null;
   const depthPipCanvas = options.depthPipCanvas || null;
   const depthState = options.depthState || null;
+  const pipSafeTopPx = options.pipSafeTopPx || 0;
   const { dx, dy, dw, dh } = viewRect;
 
   // Draw AI Depth Heatmap PIP when active
   if (config.showDepthPip && config.perceptionMode !== 'floor') {
-    drawDepthPip(ctx, viewRect, depthPipCanvas, depthState);
+    drawDepthPip(ctx, width, height, viewRect, depthPipCanvas, depthState, pipSafeTopPx);
   }
 
   // Always draw the Tap-to-Go target reticle when driving forward with a locked target

@@ -32,6 +32,7 @@ const dom = {
   fpsBadge: document.getElementById('fpsBadge'),
   depthToggleBtn: document.getElementById('depthToggleBtn'),
   lensToggleBtn: document.getElementById('lensToggleBtn'),
+  commandCard: document.getElementById('commandCard'),
   arrowIcon: document.getElementById('arrowIcon'),
   commandLabel: document.getElementById('commandLabel'),
   commandReason: document.getElementById('commandReason'),
@@ -78,6 +79,7 @@ const dom = {
   optLuma: document.getElementById('optLuma'),
   optEdge: document.getElementById('optEdge'),
   optSectors: document.getElementById('optSectors'),
+  optVehicleWidth: document.getElementById('optVehicleWidth'),
   optStop: document.getElementById('optStop'),
   optHeading: document.getElementById('optHeading'),
   optSmooth: document.getElementById('optSmooth'),
@@ -554,6 +556,17 @@ function startLoop() {
       dom.reversePromptBtn.classList.add('hidden');
     }
 
+    // Measure command card bottom edge in canvas coordinates so Portrait Depth PIP never hides behind it
+    let pipSafeTopPx = 0;
+    if (dom.commandCard && dom.overlayCanvas) {
+      const cardRect = dom.commandCard.getBoundingClientRect();
+      const canvasRect = dom.overlayCanvas.getBoundingClientRect();
+      if (canvasRect.height > 0) {
+        const scaleY = dom.overlayCanvas.height / canvasRect.height;
+        pipSafeTopPx = Math.max(0, (cardRect.bottom - canvasRect.top) * scaleY);
+      }
+    }
+
     // 5. Output (Depth PIP + Visual/Gyro Reticle + LiDAR Overlay + Giant HUD + BLE)
     drawPerceptionOverlay(
       overlayCtx,
@@ -569,6 +582,7 @@ function startLoop() {
         trackerState,
         depthPipCanvas: depthAI.getPipCanvas(),
         depthState: depthAI.getState(),
+        pipSafeTopPx,
       }
     );
     output.renderCommand(planResult, headingState, config, { reverseMode, trackerState });
@@ -607,6 +621,10 @@ function syncSettingsUI() {
 
   dom.optSectors.value = config.sectorCount;
   dom.valSectors.textContent = config.sectorCount;
+
+  if (dom.optVehicleWidth) {
+    dom.optVehicleWidth.value = String(config.vehicleWidthMargin ?? 1);
+  }
 
   const stopPct = Math.round(config.stopThreshold * 100);
   dom.optStop.value = stopPct;
@@ -864,6 +882,13 @@ dom.optSectors.addEventListener('input', () => {
   dom.valSectors.textContent = config.sectorCount;
   saveConfig(config);
 });
+
+if (dom.optVehicleWidth) {
+  dom.optVehicleWidth.addEventListener('change', () => {
+    config.vehicleWidthMargin = Number(dom.optVehicleWidth.value);
+    saveConfig(config);
+  });
+}
 
 dom.optStop.addEventListener('input', () => {
   const pct = Number(dom.optStop.value);
