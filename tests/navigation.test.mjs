@@ -320,3 +320,40 @@ test('Depth Extraction & Hybrid Fusion: close depth obstacle overrides false-cle
   );
   assert.ok(fused.sectors[0].clearance > 0.9);
 });
+
+test('Planner vehicle-width inflation: rejects narrow gap between chair legs and steers around chair', () => {
+  // Chair legs at sectors 2 & 4 (0.15), open floor UNDER chair at center sector 3 (0.88),
+  // wide clear passage on the left (sectors 0 & 1 = 0.95, 0.90)
+  const clearances = [0.95, 0.90, 0.15, 0.88, 0.15, 0.22, 0.20];
+  const sectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: clearances[index],
+    hitDetected: clearances[index] < 0.8,
+  }));
+
+  const decision = decideNavigationFrame(sectors, 0, {
+    ...DEFAULT_CONFIG,
+    vehicleWidthMargin: 1,
+  });
+  assert.equal(decision.command, COMMANDS.LEFT, 'Should steer around chair instead of under it');
+  assert.equal(decision.scores[3], -Infinity, 'Narrow center gap between chair legs must be rejected');
+});
+
+test('Depth Extraction: catches overhanging chair seat / desk top in upper body band even when floor below is clear', () => {
+  const w = 160;
+  const h = 120;
+  // Clear floor everywhere below y=60 (disparity=40), but close chair seat at y=28..52 in center (disparity=235)
+  const depthBuf = new Uint8ClampedArray(w * h).fill(40);
+  for (let y = 28; y < 52; y++) {
+    for (let x = 60; x < 100; x++) {
+      depthBuf[y * w + x] = 235;
+    }
+  }
+
+  const res = extractDepthSectors(depthBuf, w, h, DEFAULT_CONFIG, 1);
+  const centerIdx = Math.floor(res.sectors.length / 2);
+  assert.ok(res.sectors[centerIdx].clearance < 0.1, 'Overhanging chair seat must block center sector');
+  assert.equal(res.sectors[centerIdx].overhang, true);
+  assert.ok(res.sectors[0].clearance > 0.9, 'Open side should remain clear');
+});
