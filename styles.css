@@ -97,6 +97,11 @@ body {
   background: rgba(14, 116, 144, 0.72);
 }
 
+.pill.visual-locked {
+  border-color: #22c55e;
+  background: rgba(21, 128, 61, 0.82);
+}
+
 .floor-swatch {
   width: 14px;
   height: 14px;
@@ -130,6 +135,12 @@ body {
   background: rgba(14, 116, 144, 0.85);
   border-color: #38bdf8;
   color: #e0f2fe;
+}
+
+.pill-btn.ai-active {
+  background: rgba(180, 83, 9, 0.88);
+  border-color: #fbbf24;
+  color: #fef3c7;
 }
 
 .icon-btn {

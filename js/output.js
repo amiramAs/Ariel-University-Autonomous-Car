@@ -9,28 +9,44 @@ import { COMMANDS, COMMAND_META } from './config.js';
 import { projectTargetToScreenX } from './sensors.js';
 
 /**
- * Draws the Tap-to-Go AR target reticle (or off-screen edge arrow) inside `viewRect`.
+ * Draws the Hybrid Target Reticle inside `viewRect`:
+ * - Visually locked (`trackerState.isLocked`): emerald-green tracking box glued to the real object!
+ * - Gyro memory fallback (occluded/off-screen): dashed cyan/amber reticle or edge arrow.
  */
-function drawTargetReticle(ctx, viewRect, headingState, config) {
-  if (!headingState || headingState.targetHeadingDeg === null) return;
-  const relDeg = headingState.targetRelativeAngleDeg;
-  if (relDeg === null || relDeg === undefined) return;
+function drawTargetReticle(ctx, viewRect, headingState, trackerState, config) {
+  const visualLocked = Boolean(trackerState && trackerState.isLocked);
+  const hasGyroTarget = Boolean(
+    headingState &&
+      headingState.hasTarget &&
+      headingState.targetRelativeAngleDeg !== null &&
+      headingState.targetRelativeAngleDeg !== undefined
+  );
+
+  if (!visualLocked && !hasGyroTarget) return;
 
   const { dx, dy, dw, dh } = viewRect;
   const fovDeg = config.cameraFovDeg || 68;
-  const normX = projectTargetToScreenX(relDeg, fovDeg);
-  const normY = headingState.targetNormY ?? 0.44;
-  const cy = dy + Math.max(0.16, Math.min(0.84, normY)) * dh;
+  const relDeg = visualLocked
+    ? (trackerState.normX - 0.5) * fovDeg
+    : headingState.targetRelativeAngleDeg;
+
+  const normX = visualLocked
+    ? trackerState.normX
+    : projectTargetToScreenX(relDeg, fovDeg);
+  const normY = visualLocked
+    ? trackerState.normY
+    : (headingState.targetNormY ?? 0.44);
+  const cy = dy + Math.max(0.12, Math.min(0.88, normY)) * dh;
 
   ctx.save();
 
-  // Off-screen indicator on left or right edge
-  if (normX < 0.06 || normX > 0.94) {
+  // Off-screen indicator on left or right edge (gyro memory)
+  if (!visualLocked && (normX < 0.06 || normX > 0.94)) {
     const isRight = normX > 0.94;
     const edgeX = isRight ? dx + dw - 14 : dx + 14;
     const label = isRight
-      ? `🎯 ${Math.round(Math.abs(relDeg))}° ▶`
-      : `◀ ${Math.round(Math.abs(relDeg))}° 🎯`;
+      ? `🧭 ${Math.round(Math.abs(relDeg))}° ▶`
+      : `◀ ${Math.round(Math.abs(relDeg))}° 🧭`;
 
     ctx.font = '700 14px system-ui, sans-serif';
     const textW = ctx.measureText(label).width;
@@ -40,7 +56,7 @@ function drawTargetReticle(ctx, viewRect, headingState, config) {
     const boxX = isRight ? edgeX - boxW : edgeX;
     const boxY = cy - boxH / 2;
 
-    ctx.fillStyle = 'rgba(14, 116, 144, 0.88)';
+    ctx.fillStyle = 'rgba(14, 116, 144, 0.9)';
     ctx.strokeStyle = '#38bdf8';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -56,61 +72,107 @@ function drawTargetReticle(ctx, viewRect, headingState, config) {
     return;
   }
 
-  // On-screen AR target crosshair
   const cx = dx + normX * dw;
-  const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.1;
+  const pulse = 1 + Math.sin(performance.now() * 0.007) * 0.08;
+  const accent = visualLocked ? '#22c55e' : '#38bdf8';
 
   // Vertical guide line down toward the floor ROI
   ctx.setLineDash([4, 5]);
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+  ctx.strokeStyle = visualLocked
+    ? 'rgba(34, 197, 94, 0.65)'
+    : 'rgba(56, 189, 248, 0.55)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(cx, cy + 20);
+  ctx.moveTo(cx, cy + 24);
   ctx.lineTo(cx, dy + dh * (config.roiBottom ?? 0.96));
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Outer pulsing ring
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 20 * pulse, 0, Math.PI * 2);
-  ctx.stroke();
+  if (visualLocked) {
+    // Visual Lock Box (corner brackets + crisp tracking reticle)
+    const halfBox = 24 * pulse;
+    const corner = 9;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    // Top-left
+    ctx.moveTo(cx - halfBox, cy - halfBox + corner);
+    ctx.lineTo(cx - halfBox, cy - halfBox);
+    ctx.lineTo(cx - halfBox + corner, cy - halfBox);
+    // Top-right
+    ctx.moveTo(cx + halfBox - corner, cy - halfBox);
+    ctx.lineTo(cx + halfBox, cy - halfBox);
+    ctx.lineTo(cx + halfBox, cy - halfBox + corner);
+    // Bottom-right
+    ctx.moveTo(cx + halfBox, cy + halfBox - corner);
+    ctx.lineTo(cx + halfBox, cy + halfBox);
+    ctx.lineTo(cx + halfBox - corner, cy + halfBox);
+    // Bottom-left
+    ctx.moveTo(cx - halfBox + corner, cy + halfBox);
+    ctx.lineTo(cx - halfBox, cy + halfBox);
+    ctx.lineTo(cx - halfBox, cy + halfBox - corner);
+    ctx.stroke();
 
-  // Inner ring + center dot
-  ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 12, 0, Math.PI * 2);
-  ctx.fill();
+    ctx.fillStyle = 'rgba(34, 197, 94, 0.16)';
+    ctx.fillRect(cx - halfBox, cy - halfBox, halfBox * 2, halfBox * 2);
+  } else {
+    // Gyro Memory dashed ring
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 20 * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
 
+  // Center dot
   ctx.fillStyle = '#ffffff';
   ctx.beginPath();
   ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
   ctx.fill();
 
-  // Crosshair ticks
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 2;
-  const tickIn = 14;
-  const tickOut = 26;
-  ctx.beginPath();
-  ctx.moveTo(cx - tickOut, cy);
-  ctx.lineTo(cx - tickIn, cy);
-  ctx.moveTo(cx + tickIn, cy);
-  ctx.lineTo(cx + tickOut, cy);
-  ctx.moveTo(cx, cy - tickOut);
-  ctx.lineTo(cx, cy - tickIn);
-  ctx.moveTo(cx, cy + tickIn);
-  ctx.lineTo(cx, cy + tickOut);
-  ctx.stroke();
-
-  // Target badge above crosshair
+  // Status label above reticle
+  const confPct = visualLocked ? Math.round((trackerState.confidence || 0) * 100) : 0;
+  const tag = visualLocked ? `🎯 נעול (${confPct}%)` : '🧭 זיכרון כיוון';
   ctx.font = '700 13px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
-  ctx.fillStyle = '#e0f2fe';
-  ctx.fillText('🎯 יעד', cx, cy - 28);
+  ctx.fillStyle = visualLocked ? '#bbf7d0' : '#e0f2fe';
+  ctx.fillText(tag, cx, cy - 30);
 
+  ctx.restore();
+}
+
+/**
+ * Draws the colorized AI Depth Anything V2 Heatmap Picture-in-Picture in the corner of `viewRect`.
+ */
+function drawDepthPip(ctx, viewRect, depthPipCanvas, depthState) {
+  if (!depthPipCanvas || !depthState || depthState.status !== 'ready') return;
+  const { dx, dy, dw, dh } = viewRect;
+  const pipW = Math.max(96, Math.min(156, Math.round(dw * 0.27)));
+  const pipH = Math.round(pipW * (depthPipCanvas.height / Math.max(1, depthPipCanvas.width)));
+  const margin = 10;
+  const x = dx + margin;
+  const y = dy + margin;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(11, 15, 23, 0.82)';
+  ctx.strokeStyle = 'rgba(249, 142, 9, 0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x - 2, y - 2, pipW + 4, pipH + 22, 10);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.drawImage(depthPipCanvas, x, y, pipW, pipH);
+
+  ctx.font = '700 11px system-ui, sans-serif';
+  ctx.fillStyle = '#fde68a';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  const ms = depthState.latencyMs ? `${depthState.latencyMs}ms` : '...';
+  ctx.fillText(`Depth AI • ${ms}`, x + pipW / 2, y + pipH + 4);
   ctx.restore();
 }
 
@@ -131,11 +193,19 @@ export function drawPerceptionOverlay(
   ctx.clearRect(0, 0, width, height);
   const reverseMode = Boolean(options.reverseMode);
   const viewRect = options.viewRect || { dx: 0, dy: 0, dw: width, dh: height };
+  const trackerState = options.trackerState || null;
+  const depthPipCanvas = options.depthPipCanvas || null;
+  const depthState = options.depthState || null;
   const { dx, dy, dw, dh } = viewRect;
+
+  // Draw AI Depth Heatmap PIP when active
+  if (config.showDepthPip && config.perceptionMode !== 'floor') {
+    drawDepthPip(ctx, viewRect, depthPipCanvas, depthState);
+  }
 
   // Always draw the Tap-to-Go target reticle when driving forward with a locked target
   if (!reverseMode) {
-    drawTargetReticle(ctx, viewRect, headingState, config);
+    drawTargetReticle(ctx, viewRect, headingState, trackerState, config);
   }
 
   if (!perceptionResult || !config.showDebugOverlay) return;
@@ -426,22 +496,26 @@ export class OutputController {
     }
 
     // Update heading / goal pill
+    const trackerState = options.trackerState || null;
     if (this.dom.headingBadge && headingState) {
+      this.dom.headingBadge.classList.remove('locked', 'visual-locked');
       if (reverseMode) {
         this.dom.headingBadge.textContent = '🔄 מצלמת רוורס (סלפי)';
         this.dom.headingBadge.classList.add('locked');
-      } else if (headingState.targetHeadingDeg !== null && headingState.targetRelativeAngleDeg !== null) {
+      } else if (trackerState && trackerState.isLocked) {
+        const rel = Math.round((trackerState.normX - 0.5) * (config.cameraFovDeg || 68));
+        const dir = Math.abs(rel) <= 5 ? 'במרכז' : rel > 0 ? `ימינה ${rel}°` : `שמאלה ${Math.abs(rel)}°`;
+        this.dom.headingBadge.textContent = `🎯 נעול ויזואלית: ${dir}`;
+        this.dom.headingBadge.classList.add('visual-locked');
+      } else if (headingState.hasTarget && headingState.targetRelativeAngleDeg !== null) {
         const rel = Math.round(headingState.targetRelativeAngleDeg);
         const dir = Math.abs(rel) <= 5 ? 'על הקו' : rel > 0 ? `ימינה ${rel}°` : `שמאלה ${Math.abs(rel)}°`;
-        const prefix = headingState.targetIsFromTap ? '🎯 נקודה' : 'יעד נעול';
-        this.dom.headingBadge.textContent = `${prefix}: ${dir}`;
+        this.dom.headingBadge.textContent = `🧭 זיכרון כיוון: ${dir}`;
         this.dom.headingBadge.classList.add('locked');
       } else if (headingState.hasReading) {
-        this.dom.headingBadge.textContent = `כיוון: ${Math.round(headingState.currentHeadingDeg)}° (לחץ לבחירת יעד)`;
-        this.dom.headingBadge.classList.remove('locked');
+        this.dom.headingBadge.textContent = `כיוון: ${Math.round(headingState.currentHeadingDeg)}° (לחץ על אובייקט 🎯)`;
       } else {
-        this.dom.headingBadge.textContent = 'לחץ על המסך לבחירת יעד 🎯';
-        this.dom.headingBadge.classList.remove('locked');
+        this.dom.headingBadge.textContent = 'לחץ על נקודה במסך לנעילה 🎯';
       }
     }
 
