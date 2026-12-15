@@ -11,8 +11,22 @@ function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
+function percentile(arr, p) {
+  if (!arr.length) return 0;
+  arr.sort((a, b) => a - b);
+  const idx = Math.min(arr.length - 1, Math.floor(arr.length * p));
+  return arr[idx];
+}
+
 /**
  * Extracts N sector clearances [0..1] from a Depth Anything grayscale disparity buffer.
+ *
+ * Splits each vertical sector into TWO vehicle-height bands:
+ * 1. Upper overhang band (`depthBodyTop` .. 0.50): catches overhanging chair seats, desk tops,
+ *    and armrests so the tall ride-on jeep NEVER tries to drive underneath a chair or table!
+ * 2. Lower obstacle band (0.50 .. 0.80): catches chair legs, backpacks, shoes, and low walls.
+ *
+ * Takes the closer (more dangerous) reading of the two bands.
  */
 export function extractDepthSectors(depthData, width, height, config, channels = 1) {
   const sectorCount = Math.max(3, config.sectorCount || 7);
@@ -20,9 +34,10 @@ export function extractDepthSectors(depthData, width, height, config, channels =
   const roiTop = config.roiTop ?? 0.42;
   const roiBottom = config.roiBottom ?? 0.96;
 
-  // Obstacle band: ignore ceiling/far wall above 0.36 and immediate floor under bumper below 0.78
-  const bandTopPx = Math.max(0, Math.floor(height * 0.36));
-  const bandBottomPx = Math.min(height - 1, Math.floor(height * 0.78));
+  const upperTopPx = Math.max(0, Math.floor(height * (config.depthBodyTop ?? 0.20)));
+  const splitPx = Math.floor(height * 0.50);
+  const lowerBottomPx = Math.min(height - 1, Math.floor(height * 0.80));
+
   const nearThr = config.depthNearThreshold ?? 0.74;
   const farThr = config.depthFarThreshold ?? 0.28;
   const range = Math.max(0.1, nearThr - farThr);
@@ -32,7 +47,8 @@ export function extractDepthSectors(depthData, width, height, config, channels =
   const colHalfW = Math.max(2, Math.round(width * 0.04));
 
   const sectors = [];
-  const samples = [];
+  const upperSamples = [];
+  const lowerSamples = [];
 
   for (let i = 0; i < sectorCount; i++) {
     const t = sectorCount === 1 ? 0.5 : i / (sectorCount - 1);
@@ -42,23 +58,28 @@ export function extractDepthSectors(depthData, width, height, config, channels =
     const xEnd = Math.min(width - 1, cx + colHalfW);
     const angleDeg = (t - 0.5) * fovDeg;
 
-    samples.length = 0;
-    for (let y = bandTopPx; y <= bandBottomPx; y += 2) {
+    upperSamples.length = 0;
+    for (let y = upperTopPx; y < splitPx; y += 2) {
       const rowOffset = y * width;
       for (let x = xStart; x <= xEnd; x += 2) {
-        const val = depthData[(rowOffset + x) * channels];
-        samples.push(val);
+        upperSamples.push(depthData[(rowOffset + x) * channels]);
       }
     }
 
-    let p85Norm = 0;
-    if (samples.length > 0) {
-      samples.sort((a, b) => a - b);
-      const idx85 = Math.min(samples.length - 1, Math.floor(samples.length * 0.85));
-      p85Norm = samples[idx85] / 255;
+    lowerSamples.length = 0;
+    for (let y = splitPx; y <= lowerBottomPx; y += 2) {
+      const rowOffset = y * width;
+      for (let x = xStart; x <= xEnd; x += 2) {
+        lowerSamples.push(depthData[(rowOffset + x) * channels]);
+      }
     }
 
-    const clearance = clamp((nearThr - p85Norm) / range, 0, 1);
+    const upperNear = percentile(upperSamples, 0.85) / 255;
+    const lowerNear = percentile(lowerSamples, 0.85) / 255;
+    const worstNear = Math.max(upperNear, lowerNear);
+    const isOverhang = upperNear > lowerNear + 0.08 && upperNear > farThr + 0.15;
+
+    const clearance = clamp((nearThr - worstNear) / range, 0, 1);
     const hitNormY = roiBottom - clearance * (roiBottom - roiTop);
 
     sectors.push({
@@ -66,9 +87,10 @@ export function extractDepthSectors(depthData, width, height, config, channels =
       normX,
       angleDeg,
       clearance,
-      nearness: p85Norm,
+      nearness: worstNear,
+      overhang: isOverhang,
       hitDetected: clearance < 0.92,
-      hitReason: 'depth',
+      hitReason: isOverhang ? 'depth-overhang' : 'depth',
       startNormY: roiBottom,
       hitNormY,
     });

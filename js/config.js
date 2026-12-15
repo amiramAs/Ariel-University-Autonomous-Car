@@ -29,6 +29,7 @@ export const DEFAULT_CONFIG = {
   stopThreshold: 0.22,          // If front corridor clearance < this -> immediate STOP
   cautionThreshold: 0.48,       // Below this, strongly prefer steering away
   minPassableClearance: 0.28,   // Minimum clearance required to consider a sector navigable
+  vehicleWidthMargin: 1,        // Obstacle inflation radius in sectors (0=narrow, 1=jeep 3-sector corridor, 2=wide)
   headingWeight: 0.55,          // How strongly the car tries to return to locked target heading (0..1)
   headingDeadbandDeg: 10,       // Within ±10° of target heading, treat as "straight ahead"
   centerBonus: 0.08,            // Slight bias toward going straight when clearances are nearly equal
@@ -42,6 +43,7 @@ export const DEFAULT_CONFIG = {
   depthWeight: 0.55,          // Weight of AI Depth in hybrid fusion (0..1)
   depthNearThreshold: 0.74,   // Disparity >= this -> blocked (clearance 0)
   depthFarThreshold: 0.28,    // Disparity <= this -> fully open (clearance 1)
+  depthBodyTop: 0.20,         // Upper body height in depth map (catches chair seats / desk overhangs!)
   showDepthPip: true,         // Show live colorized AI depth heatmap in corner
 
   // UI & Feedback
