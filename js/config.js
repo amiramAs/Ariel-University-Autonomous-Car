@@ -37,6 +37,13 @@ export const DEFAULT_CONFIG = {
   smoothingFrames: 7,           // Sliding window for majority vote (~0.25s at 30 FPS)
   stopFastFrames: 2,            // STOP reacts faster for safety
 
+  // Perception mode: 'floor' (Method B, 30 FPS) | 'hybrid' (Method B + Depth Anything V2) | 'depth' (Depth AI only)
+  perceptionMode: 'floor',
+  depthWeight: 0.55,          // Weight of AI Depth in hybrid fusion (0..1)
+  depthNearThreshold: 0.74,   // Disparity >= this -> blocked (clearance 0)
+  depthFarThreshold: 0.28,    // Disparity <= this -> fully open (clearance 1)
+  showDepthPip: true,         // Show live colorized AI depth heatmap in corner
+
   // UI & Feedback
   showDebugOverlay: true,
   soundEnabled: false,
