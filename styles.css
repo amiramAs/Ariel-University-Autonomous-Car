@@ -97,6 +97,11 @@ body {
   background: rgba(14, 116, 144, 0.72);
 }
 
+.pill.visual-locked {
+  border-color: #22c55e;
+  background: rgba(21, 128, 61, 0.82);
+}
+
 .floor-swatch {
   width: 14px;
   height: 14px;
@@ -130,6 +135,12 @@ body {
   background: rgba(14, 116, 144, 0.85);
   border-color: #38bdf8;
   color: #e0f2fe;
+}
+
+.pill-btn.ai-active {
+  background: rgba(180, 83, 9, 0.88);
+  border-color: #fbbf24;
+  color: #fef3c7;
 }
 
 .icon-btn {
@@ -570,19 +581,47 @@ body {
   line-height: 1.4;
 }
 
-/* Landscape tweak for phone mounted horizontally */
-@media (orientation: landscape) and (max-height: 520px) {
+/* Landscape layout: move Command HUD into the right black panel so the camera stays 100% unobstructed */
+@media (orientation: landscape) {
   .command-hud {
-    top: 50px;
+    top: 50%;
+    right: max(12px, env(safe-area-inset-right));
+    left: auto;
+    width: min(26vw, 240px);
+    transform: translateY(-54%);
+    justify-content: flex-end;
   }
   .command-card {
-    padding: 8px 16px;
+    width: 100%;
+    flex-direction: column;
+    text-align: center;
+    padding: 14px 12px;
+    gap: 8px;
   }
   .arrow-icon {
-    width: 56px;
-    height: 56px;
+    width: 68px;
+    height: 68px;
   }
   .command-label {
-    font-size: 1.9rem;
+    font-size: clamp(1.7rem, 4.2vw, 2.3rem);
+  }
+  .command-reason {
+    white-space: normal;
+    font-size: 0.82rem;
+    line-height: 1.25;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 430px) {
+  .command-card {
+    padding: 10px 10px;
+    gap: 4px;
+  }
+  .arrow-icon {
+    width: 54px;
+    height: 54px;
+  }
+  .command-label {
+    font-size: 1.65rem;
   }
 }

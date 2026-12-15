@@ -27,14 +27,15 @@
         </span>
       </div>
       <div class="top-actions">
-        <button id="lensToggleBtn" class="pill-btn" title="החלף בין עדשה רגילה (1x) לרחבה (0.5x)">1x</button>
+        <button id="depthToggleBtn" class="pill-btn" title="הפעל / החלף מצב עומק AI (Depth Anything V2 Small)">🧠 AI</button>
+        <button id="lensToggleBtn" class="pill-btn hidden" title="החלף בין עדשה רגילה (1x) לרחבה (0.5x)">1x</button>
         <button id="settingsBtn" class="icon-btn" aria-label="הגדרות" title="הגדרות וכיול">⚙️</button>
       </div>
     </header>
 
-    <!-- Giant Operator Command HUD (upper half, clear of floor ROI) -->
+    <!-- Giant Operator Command HUD -->
     <main class="command-hud" aria-live="polite">
-      <div class="command-card">
+      <div id="commandCard" class="command-card">
         <div id="arrowIcon" class="arrow-icon" data-command="STOP">
           <!-- Forward / Left / Right Arrow -->
           <svg class="svg-arrow" viewBox="0 0 100 100" aria-hidden="true">
@@ -113,6 +114,31 @@
 
       <div class="drawer-body">
         <div class="setting-group">
+          <h3>🧠 מודל עומק (Depth Anything V2 Small)</h3>
+          <label class="toggle-row">
+            <span>שיטת זיהוי מכשולים</span>
+            <select id="optPerceptionMode" class="lens-select">
+              <option value="floor">⚡ רצפה בלבד (30 FPS)</option>
+              <option value="hybrid">🧠 היברידי (רצפה + Depth AI)</option>
+              <option value="depth">🗺️ Depth Anything V2 בלבד</option>
+            </select>
+          </label>
+          <p id="depthDiagText" class="hint-text">סטטוס עומק AI: כבוי (לחץ 🧠 AI להפעלה, ~25MB)</p>
+          <label class="toggle-row">
+            <span>הצג מפת עומק צבעונית (PIP)</span>
+            <input id="optDepthPip" type="checkbox" checked />
+          </label>
+          <label class="slider-row">
+            <span>משקל עומק AI בהיברידי: <strong id="valDepthWeight">55%</strong></span>
+            <input id="optDepthWeight" type="range" min="15" max="90" step="5" />
+          </label>
+          <label class="slider-row">
+            <span>רגישות מכשול קרוב בעומק: <strong id="valDepthNear">74%</strong></span>
+            <input id="optDepthNear" type="range" min="50" max="92" step="2" />
+          </label>
+        </div>
+
+        <div class="setting-group">
           <h3>מצלמה ועדשה</h3>
           <label class="toggle-row">
             <span>עדשה אחורית</span>
@@ -169,6 +195,14 @@
 
         <div class="setting-group">
           <h3>ניווט והחלקה</h3>
+          <label class="toggle-row">
+            <span>רוחב מעבר לרכב</span>
+            <select id="optVehicleWidth" class="lens-select">
+              <option value="0">צר (ללא ניפוח)</option>
+              <option value="1">ג׳יפ — מומלץ (3 גזרות)</option>
+              <option value="2">רחב מאוד (5 גזרות)</option>
+            </select>
+          </label>
           <label class="slider-row">
             <span>סף עצירת חירום: <strong id="valStop">22%</strong></span>
             <input id="optStop" type="range" min="10" max="45" step="1" />

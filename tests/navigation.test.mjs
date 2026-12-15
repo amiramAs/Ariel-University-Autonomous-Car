@@ -4,12 +4,15 @@ import assert from 'node:assert/strict';
 import { DEFAULT_CONFIG, COMMANDS } from '../js/config.js';
 import { calibrateFloorFromBuffer, analyzeFloorBuffer } from '../js/perception.js';
 import {
+  HeadingSensor,
   computeCameraHeadingDeg,
   computeTargetRelativeAngle,
   computeTapAngleOffsetDeg,
   projectTargetToScreenX,
   wrapAngleDeg,
 } from '../js/sensors.js';
+import { VisualTargetTracker } from '../js/tracker.js';
+import { extractDepthSectors, fusePerceptionSectors } from '../js/fusion.js';
 import { decideNavigationFrame, NavigationPlanner } from '../js/planner.js';
 
 function createBuffer(width, height, r, g, b) {
@@ -226,4 +229,131 @@ test('Planner reverse mode: returns REVERSE when rear is clear and STOP when blo
   }));
   const revStop = decideNavigationFrame(blockedRear, 0, DEFAULT_CONFIG, { reverseMode: true });
   assert.equal(revStop.command, COMMANDS.STOP);
+});
+
+test('Sensors: locking target before first gyro tick resolves on real reading instead of freezing virtual=0', () => {
+  const sensor = new HeadingSensor();
+  sensor.lockTargetWithOffset(20, 0.5, true);
+  assert.equal(sensor.virtualHeadingDeg, null, 'Must not overwrite virtualHeadingDeg!');
+  assert.equal(sensor.hasTarget(), true);
+
+  // First real orientation tick arrives facing North (0°): target becomes +20°
+  sensor._handleOrientation({ alpha: 0, beta: 75, gamma: 0 }, 'deviceorientation');
+  assert.ok(Math.abs(wrapAngleDeg(sensor.targetHeadingDeg - 20)) < 1e-3);
+
+  // Rotate 20° clockwise (alpha = 340°) -> camera now points directly at target (relative ~ 0°)
+  for (let i = 0; i < 20; i++) {
+    sensor._handleOrientation({ alpha: 340, beta: 75, gamma: 0 }, 'deviceorientation');
+  }
+  assert.ok(Math.abs(sensor.getTargetRelativeAngle()) < 2);
+});
+
+test('Visual Tracker: locks onto a textured object and follows it when it moves in the frame', () => {
+  const w = 160;
+  const h = 120;
+
+  // Frame 1: bright checkerboard/two-tone target centered at (80, 60)
+  const frame1 = createBuffer(w, h, 180, 180, 180);
+  drawRect(frame1, w, h, 72, 52, 88, 68, 25, 40, 190);
+  drawRect(frame1, w, h, 76, 56, 84, 64, 240, 210, 40);
+
+  const tracker = new VisualTargetTracker();
+  const initState = tracker.lockAt(frame1, w, h, 80 / w, 60 / h);
+  assert.equal(initState.isLocked, true);
+  assert.equal(initState.hasTexture, true);
+
+  // Frame 2: same object shifted right by +12px and down by +4px -> (92, 64)
+  const frame2 = createBuffer(w, h, 180, 180, 180);
+  drawRect(frame2, w, h, 84, 56, 100, 72, 25, 40, 190);
+  drawRect(frame2, w, h, 88, 60, 96, 68, 240, 210, 40);
+
+  // Run 3 frames so smoothing converges closely onto (92, 64)
+  let st;
+  for (let i = 0; i < 3; i++) {
+    st = tracker.update(frame2, w, h, { gyroDeltaDeg: 0, fovDeg: 68 });
+  }
+  assert.equal(st.isLocked, true);
+  assert.ok(Math.abs(st.normX * w - 92) <= 2, `Expected tracked X ~92, got ${st.normX * w}`);
+  assert.ok(Math.abs(st.normY * h - 64) <= 2, `Expected tracked Y ~64, got ${st.normY * h}`);
+
+  // Frame 3: target disappears (occluded by blank gray) -> tracker reports lost after 3 frames
+  const blank = createBuffer(w, h, 180, 180, 180);
+  for (let i = 0; i < 4; i++) {
+    st = tracker.update(blank, w, h, { gyroDeltaDeg: 0, fovDeg: 68 });
+  }
+  assert.equal(st.status, 'lost');
+});
+
+test('Depth Extraction & Hybrid Fusion: close depth obstacle overrides false-clear floor reading', () => {
+  const w = 160;
+  const h = 120;
+  // Grayscale disparity buffer (1 channel): far background = 45, close obstacle in center = 235
+  const depthBuf = new Uint8ClampedArray(w * h).fill(45);
+  for (let y = 45; y < 95; y++) {
+    for (let x = 62; x < 98; x++) {
+      depthBuf[y * w + x] = 235;
+    }
+  }
+
+  const depthRes = extractDepthSectors(depthBuf, w, h, DEFAULT_CONFIG, 1);
+  const centerIdx = Math.floor(depthRes.sectors.length / 2);
+  assert.ok(depthRes.sectors[centerIdx].clearance < 0.1, 'Center should be blocked in depth map');
+  assert.ok(depthRes.sectors[0].clearance > 0.9, 'Far left should be open in depth map');
+
+  // Simulate Method B missing a white wall (floor says 0.95 clear everywhere)
+  const fakeFloorRes = {
+    roiTop: 0.42,
+    roiBottom: 0.96,
+    sectors: depthRes.sectors.map((s) => ({ ...s, clearance: 0.95, hitDetected: false })),
+  };
+
+  const fused = fusePerceptionSectors(fakeFloorRes, depthRes, {
+    ...DEFAULT_CONFIG,
+    perceptionMode: 'hybrid',
+    depthWeight: 0.55,
+  });
+
+  assert.equal(fused.activeMode, 'hybrid');
+  assert.ok(
+    fused.sectors[centerIdx].clearance < 0.25,
+    `Hybrid fusion must catch obstacle missed by floor detector, got ${fused.sectors[centerIdx].clearance}`
+  );
+  assert.ok(fused.sectors[0].clearance > 0.9);
+});
+
+test('Planner vehicle-width inflation: rejects narrow gap between chair legs and steers around chair', () => {
+  // Chair legs at sectors 2 & 4 (0.15), open floor UNDER chair at center sector 3 (0.88),
+  // wide clear passage on the left (sectors 0 & 1 = 0.95, 0.90)
+  const clearances = [0.95, 0.90, 0.15, 0.88, 0.15, 0.22, 0.20];
+  const sectors = [-34, -22, -11, 0, 11, 22, 34].map((angleDeg, index) => ({
+    index,
+    angleDeg,
+    clearance: clearances[index],
+    hitDetected: clearances[index] < 0.8,
+  }));
+
+  const decision = decideNavigationFrame(sectors, 0, {
+    ...DEFAULT_CONFIG,
+    vehicleWidthMargin: 1,
+  });
+  assert.equal(decision.command, COMMANDS.LEFT, 'Should steer around chair instead of under it');
+  assert.equal(decision.scores[3], -Infinity, 'Narrow center gap between chair legs must be rejected');
+});
+
+test('Depth Extraction: catches overhanging chair seat / desk top in upper body band even when floor below is clear', () => {
+  const w = 160;
+  const h = 120;
+  // Clear floor everywhere below y=60 (disparity=40), but close chair seat at y=28..52 in center (disparity=235)
+  const depthBuf = new Uint8ClampedArray(w * h).fill(40);
+  for (let y = 28; y < 52; y++) {
+    for (let x = 60; x < 100; x++) {
+      depthBuf[y * w + x] = 235;
+    }
+  }
+
+  const res = extractDepthSectors(depthBuf, w, h, DEFAULT_CONFIG, 1);
+  const centerIdx = Math.floor(res.sectors.length / 2);
+  assert.ok(res.sectors[centerIdx].clearance < 0.1, 'Overhanging chair seat must block center sector');
+  assert.equal(res.sectors[centerIdx].overhang, true);
+  assert.ok(res.sectors[0].clearance > 0.9, 'Open side should remain clear');
 });

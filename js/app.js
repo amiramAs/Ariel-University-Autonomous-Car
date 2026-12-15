@@ -1,16 +1,22 @@
 /**
- * Main Application Controller.
- * Connects CameraManager / Simulator -> FloorPerception -> HeadingSensor -> NavigationPlanner -> OutputController.
+ * Main Application Controller (Feature Branch: Visual Target Lock + Depth Anything V2 Small).
  *
- * Features:
- * - Tap anywhere on screen to set a Tap-to-Go target point (🎯)
- * - 0.5x Ultrawide / 1x Normal rear lens toggle + manual rear lens picker
- * - Selfie camera Reverse Mode (🔄 רוורס) with mirrored preview and obstacle detection behind the car
+ * Pipeline:
+ * Camera / Simulator
+ *   -> FloorPerception (30 FPS Method B)
+ *   -> DepthEstimatorManager (async Web Worker: Depth Anything V2 Small)
+ *   -> Hybrid Fusion (`fusion.js`)
+ *   -> VisualTargetTracker (30 FPS NCC) + HeadingSensor (3D Gyro Fusion)
+ *   -> NavigationPlanner (VFH + Smoothing + Reverse Mode)
+ *   -> OutputController (Giant HUD + LiDAR + AR Reticle + Depth Heatmap PIP + BLE)
  */
 
 import { DEFAULT_CONFIG, COMMANDS, loadConfig, saveConfig } from './config.js';
 import { FloorPerception } from './perception.js';
-import { HeadingSensor, computeTapAngleOffsetDeg } from './sensors.js';
+import { HeadingSensor, computeTapAngleOffsetDeg, projectTargetToScreenX } from './sensors.js';
+import { VisualTargetTracker } from './tracker.js';
+import { DepthEstimatorManager } from './depth.js';
+import { fusePerceptionSectors } from './fusion.js';
 import { NavigationPlanner } from './planner.js';
 import { OutputController, drawPerceptionOverlay } from './output.js';
 import { CameraManager, CAMERA_FOV } from './camera.js';
@@ -24,7 +30,9 @@ const dom = {
   headingBadge: document.getElementById('headingBadge'),
   floorSwatch: document.getElementById('floorSwatch'),
   fpsBadge: document.getElementById('fpsBadge'),
+  depthToggleBtn: document.getElementById('depthToggleBtn'),
   lensToggleBtn: document.getElementById('lensToggleBtn'),
+  commandCard: document.getElementById('commandCard'),
   arrowIcon: document.getElementById('arrowIcon'),
   commandLabel: document.getElementById('commandLabel'),
   commandReason: document.getElementById('commandReason'),
@@ -54,6 +62,13 @@ const dom = {
   simScenarioBlocked: document.getElementById('simScenarioBlocked'),
   simScenarioClear: document.getElementById('simScenarioClear'),
   // Settings inputs
+  optPerceptionMode: document.getElementById('optPerceptionMode'),
+  depthDiagText: document.getElementById('depthDiagText'),
+  optDepthPip: document.getElementById('optDepthPip'),
+  optDepthWeight: document.getElementById('optDepthWeight'),
+  valDepthWeight: document.getElementById('valDepthWeight'),
+  optDepthNear: document.getElementById('optDepthNear'),
+  valDepthNear: document.getElementById('valDepthNear'),
   optRearLens: document.getElementById('optRearLens'),
   cameraDiagText: document.getElementById('cameraDiagText'),
   optFov: document.getElementById('optFov'),
@@ -64,6 +79,7 @@ const dom = {
   optLuma: document.getElementById('optLuma'),
   optEdge: document.getElementById('optEdge'),
   optSectors: document.getElementById('optSectors'),
+  optVehicleWidth: document.getElementById('optVehicleWidth'),
   optStop: document.getElementById('optStop'),
   optHeading: document.getElementById('optHeading'),
   optSmooth: document.getElementById('optSmooth'),
@@ -83,8 +99,24 @@ let config = loadConfig();
 const camera = new CameraManager(dom.video);
 const perception = new FloorPerception(config);
 const sensors = new HeadingSensor();
+const tracker = new VisualTargetTracker();
 const planner = new NavigationPlanner(config);
 const simulator = new RoomSimulator(640, 480);
+
+const depthAI = new DepthEstimatorManager((st) => {
+  updateDepthUI(st);
+  if (st.status === 'ready') {
+    showToast(`🧠 Depth Anything V2 מוכן! (${st.backend})`, 2600);
+  } else if (st.status === 'error') {
+    showToast(`שגיאה בטעינת עומק AI: ${st.errorMsg}`, 3500);
+    if (config.perceptionMode !== 'floor') {
+      config.perceptionMode = 'floor';
+      saveConfig(config);
+      syncSettingsUI();
+    }
+  }
+});
+
 const output = new OutputController(
   {
     hudFrame: dom.hudFrame,
@@ -133,11 +165,6 @@ function resizeCanvases() {
   }
 }
 
-/**
- * Draws the FULL uncropped source frame ("contain") onto stageCanvas so we NEVER chop off
- * the left/right edges of the camera in portrait mode (preserving ~2.5x wider FOV on phones!).
- * Returns the exact destination rect `{ dx, dy, dw, dh }` used for pixel-aligned overlay & taps.
- */
 function drawContainFrame(source, srcW, srcH, mirrorX = false) {
   const dstW = dom.stageCanvas.width;
   const dstH = dom.stageCanvas.height;
@@ -151,11 +178,9 @@ function drawContainFrame(source, srcW, srcH, mirrorX = false) {
   let dy = 0;
 
   if (srcAspect > dstAspect) {
-    // Source is wider than screen (e.g. 4:3 camera on portrait phone): fit full width!
     dw = dstW;
     dh = dstW / srcAspect;
     dx = 0;
-    // Place slightly below the top HUD card so the HUD doesn't block the horizon
     dy = Math.max(0, (dstH - dh) * 0.56);
   } else {
     dh = dstH;
@@ -187,7 +212,7 @@ async function requestWakeLock() {
       wakeLock = await navigator.wakeLock.request('screen');
     }
   } catch {
-    // Non-fatal if Wake Lock isn't permitted
+    // Non-fatal
   }
 }
 
@@ -219,12 +244,45 @@ function populateRearLensSelector() {
   });
 }
 
+function updateDepthUI(st = depthAI.getState()) {
+  const mode = config.perceptionMode || 'floor';
+
+  if (st.status === 'loading') {
+    dom.depthToggleBtn.textContent = `🧠 ${st.progress}%`;
+    dom.depthToggleBtn.classList.add('ai-active');
+    dom.depthDiagText.textContent = `טוען Depth Anything V2 Small... ${st.progress}% (יורד פעם אחת ונשמר במטמון)`;
+    return;
+  }
+
+  if (st.status === 'ready') {
+    const labelMap = {
+      floor: '⚡ רצפה',
+      hybrid: '🧠 היברידי',
+      depth: '🗺️ עומק',
+    };
+    dom.depthToggleBtn.textContent = labelMap[mode] || '🧠 AI';
+    dom.depthToggleBtn.classList.toggle('ai-active', mode !== 'floor');
+    const ms = st.latencyMs ? `${st.latencyMs}ms` : 'ממתין לפריים';
+    dom.depthDiagText.textContent = `פעיל: ${st.backend} | זמן חישוב: ${ms}`;
+    return;
+  }
+
+  if (st.status === 'error') {
+    dom.depthToggleBtn.textContent = '🧠 AI';
+    dom.depthToggleBtn.classList.remove('ai-active');
+    dom.depthDiagText.textContent = `שגיאה: ${st.errorMsg}`;
+    return;
+  }
+
+  dom.depthToggleBtn.textContent = '🧠 AI';
+  dom.depthToggleBtn.classList.remove('ai-active');
+  dom.depthDiagText.textContent = 'סטטוס עומק AI: כבוי (לחץ 🧠 AI להפעלה, ~25MB)';
+}
+
 function updateCameraButtonsUI() {
-  // Reverse button
   dom.reverseBtn.classList.toggle('reverse-active', reverseMode);
   dom.reverseBtn.textContent = reverseMode ? '⬆️ קדימה' : '🔄 רוורס';
 
-  // Hide the 1x/0.5x lens button when the browser doesn't expose an ultrawide option (or during reverse mode)
   const canToggleWide = config.simulationMode || camera.hasUltrawideOption();
   dom.lensToggleBtn.classList.toggle('hidden', reverseMode || !canToggleWide);
 
@@ -237,11 +295,24 @@ function updateCameraButtonsUI() {
   }
 }
 
+async function activatePerceptionMode(mode) {
+  config.perceptionMode = mode;
+  saveConfig(config);
+  syncSettingsUI();
+
+  if (mode !== 'floor' && depthAI.status !== 'ready') {
+    showToast('טוען Depth Anything V2 Small ברקע (~25MB)... שיטה ב׳ ממשיכה לרוץ בינתיים', 3200);
+    await depthAI.ensureLoaded();
+  }
+  updateDepthUI();
+}
+
 async function startCameraMode() {
   dom.startError.classList.add('hidden');
   config.simulationMode = false;
   reverseMode = false;
   sensors.setVirtualHeading(null);
+  tracker.clear();
   dom.simBar.classList.add('hidden');
   dom.switchModeBtn.textContent = 'עבור לסימולציה';
 
@@ -261,7 +332,15 @@ async function startCameraMode() {
     paused = false;
     dom.pauseBtn.textContent = '⏸️ השהה';
     updateCameraButtonsUI();
-    showToast('המצלמה פועלת — לחץ על נקודה במסך לבחירת יעד 🎯', 2800);
+    updateLockButtonUI();
+    updateDepthUI();
+
+    // Auto-resume AI Depth if user had previously selected hybrid/depth
+    if (config.perceptionMode !== 'floor') {
+      depthAI.ensureLoaded();
+    }
+
+    showToast('המצלמה פועלת — לחץ על אובייקט/נקודה לנעילה ויזואלית 🎯', 2800);
     startLoop();
   } catch (err) {
     dom.startError.textContent = `לא הצלחנו לפתוח מצלמה (${err.name || err.message}). בדוק הרשאות מצלמה או השתמש בסימולציה.`;
@@ -273,6 +352,7 @@ async function startSimulationMode() {
   camera.stop();
   config.simulationMode = true;
   reverseMode = false;
+  tracker.clear();
   dom.simBar.classList.remove('hidden');
   dom.switchModeBtn.textContent = 'עבור למצלמה';
   sensors.setVirtualHeading(Number(dom.simHeadingSlider.value) || 0);
@@ -283,7 +363,14 @@ async function startSimulationMode() {
   paused = false;
   dom.pauseBtn.textContent = '⏸️ השהה';
   updateCameraButtonsUI();
-  showToast('סימולציה פעילה — לחץ על נקודה בתמונה לבחירת יעד 🎯', 2600);
+  updateLockButtonUI();
+  updateDepthUI();
+
+  if (config.perceptionMode !== 'floor') {
+    depthAI.ensureLoaded();
+  }
+
+  showToast('סימולציה פעילה — לחץ על כל נקודה בתמונה לנעילה ויזואלית 🎯', 2600);
   startLoop();
 }
 
@@ -353,7 +440,7 @@ async function toggleUltrawideLens() {
     perception.resetCalibration();
 
     if (status.warning) {
-      showToast(`${status.warning} (ניתן לבחור ידנית בהגדרות ⚙️)`, 3200);
+      showToast(status.warning, 3400);
     } else {
       showToast(
         status.ultrawideActive
@@ -386,7 +473,6 @@ function startLoop() {
       const simCanvas = simulator.render(dtMs / 1000, { reverseMode });
       viewRect = drawContainFrame(simCanvas, simCanvas.width, simCanvas.height, false);
     } else if (dom.video.readyState >= 2) {
-      // Mirror horizontally when using selfie camera so Left/Right match natural rearview
       viewRect = drawContainFrame(
         dom.video,
         dom.video.videoWidth,
@@ -397,19 +483,64 @@ function startLoop() {
 
     if (!viewRect) return;
 
-    // 1. Perception (Method B Virtual LiDAR — operates strictly on the uncropped camera region!)
-    const perceptionResult = perception.processFrame(dom.stageCanvas, config, viewRect);
+    // 1. Fast 30 FPS Perception (Method B Virtual LiDAR on exact uncropped frame)
+    const floorResult = perception.processFrame(dom.stageCanvas, config, viewRect);
 
-    if (perceptionResult.floorModel && perceptionResult.floorModel.sampleRgb) {
-      const [r, g, b] = perceptionResult.floorModel.sampleRgb;
+    if (floorResult.floorModel && floorResult.floorModel.sampleRgb) {
+      const [r, g, b] = floorResult.floorModel.sampleRgb;
       dom.floorSwatch.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
     }
 
-    // 2. Sensors + Navigation Planner
+    // 2. Async AI Depth Anything V2 Small (Web Worker — zero blocking!)
+    let depthResult = null;
+    if (config.perceptionMode !== 'floor' && perception.lastImageData) {
+      depthAI.submitFrame(
+        perception.lastImageData.data,
+        perception.canvas.width,
+        perception.canvas.height
+      );
+      depthResult = depthAI.getLatestSectors(config);
+      if (depthAI.status === 'ready') {
+        dom.depthDiagText.textContent = `פעיל: ${depthAI.backend} | זמן חישוב: ${depthAI.latencyMs || '...'}ms`;
+      }
+    }
+
+    const fusedPerception = fusePerceptionSectors(floorResult, depthResult, config);
+
+    // 3. Visual Target Tracking + Gyroscope Sensor Fusion
+    const fovDeg = config.cameraFovDeg || 68;
+    const gyroDeltaDeg = sensors.consumeHeadingDelta();
+    let trackerState = tracker.getState();
+
+    if (!reverseMode && tracker.active && perception.lastImageData) {
+      const gyroRelDeg = sensors.getTargetRelativeAngle();
+      const gyroProjectedNormX =
+        gyroRelDeg !== null ? projectTargetToScreenX(gyroRelDeg, fovDeg) : null;
+
+      trackerState = tracker.update(
+        perception.lastImageData.data,
+        perception.canvas.width,
+        perception.canvas.height,
+        { gyroDeltaDeg, fovDeg, gyroProjectedNormX }
+      );
+
+      // When visually locked, continuously sync the gyro target heading (zero drift!)
+      if (trackerState.isLocked) {
+        const visualAngleDeg = computeTapAngleOffsetDeg(trackerState.normX, fovDeg);
+        sensors.syncTargetFromVisualAngle(visualAngleDeg, trackerState.normY);
+      }
+    }
+
     const headingState = sensors.getState();
+    const effectiveTargetAngleDeg =
+      !reverseMode && trackerState.isLocked
+        ? computeTapAngleOffsetDeg(trackerState.normX, fovDeg)
+        : headingState.targetRelativeAngleDeg;
+
+    // 4. Navigation Planner
     const planResult = planner.update(
-      perceptionResult.sectors,
-      headingState.targetRelativeAngleDeg,
+      fusedPerception.sectors,
+      effectiveTargetAngleDeg,
       config,
       { reverseMode }
     );
@@ -425,18 +556,36 @@ function startLoop() {
       dom.reversePromptBtn.classList.add('hidden');
     }
 
-    // 3. Output (AR Target Reticle + LiDAR Overlay + Giant HUD + optional BLE)
+    // Measure command card bottom edge in canvas coordinates so Portrait Depth PIP never hides behind it
+    let pipSafeTopPx = 0;
+    if (dom.commandCard && dom.overlayCanvas) {
+      const cardRect = dom.commandCard.getBoundingClientRect();
+      const canvasRect = dom.overlayCanvas.getBoundingClientRect();
+      if (canvasRect.height > 0) {
+        const scaleY = dom.overlayCanvas.height / canvasRect.height;
+        pipSafeTopPx = Math.max(0, (cardRect.bottom - canvasRect.top) * scaleY);
+      }
+    }
+
+    // 5. Output (Depth PIP + Visual/Gyro Reticle + LiDAR Overlay + Giant HUD + BLE)
     drawPerceptionOverlay(
       overlayCtx,
       dom.overlayCanvas.width,
       dom.overlayCanvas.height,
-      perceptionResult,
+      fusedPerception,
       planResult,
       config,
       headingState,
-      { reverseMode, viewRect }
+      {
+        reverseMode,
+        viewRect,
+        trackerState,
+        depthPipCanvas: depthAI.getPipCanvas(),
+        depthState: depthAI.getState(),
+        pipSafeTopPx,
+      }
     );
-    output.renderCommand(planResult, headingState, config, { reverseMode });
+    output.renderCommand(planResult, headingState, config, { reverseMode, trackerState });
   };
 
   rafId = requestAnimationFrame(tick);
@@ -444,6 +593,17 @@ function startLoop() {
 
 // --- Settings UI Sync ---
 function syncSettingsUI() {
+  dom.optPerceptionMode.value = config.perceptionMode || 'floor';
+  dom.optDepthPip.checked = Boolean(config.showDepthPip);
+
+  const dwPct = Math.round((config.depthWeight ?? 0.55) * 100);
+  dom.optDepthWeight.value = dwPct;
+  dom.valDepthWeight.textContent = `${dwPct}%`;
+
+  const dnPct = Math.round((config.depthNearThreshold ?? 0.74) * 100);
+  dom.optDepthNear.value = dnPct;
+  dom.valDepthNear.textContent = `${dnPct}%`;
+
   dom.optDebugOverlay.checked = Boolean(config.showDebugOverlay);
   dom.optSound.checked = Boolean(config.soundEnabled);
 
@@ -462,6 +622,10 @@ function syncSettingsUI() {
   dom.optSectors.value = config.sectorCount;
   dom.valSectors.textContent = config.sectorCount;
 
+  if (dom.optVehicleWidth) {
+    dom.optVehicleWidth.value = String(config.vehicleWidthMargin ?? 1);
+  }
+
   const stopPct = Math.round(config.stopThreshold * 100);
   dom.optStop.value = stopPct;
   dom.valStop.textContent = `${stopPct}%`;
@@ -475,7 +639,7 @@ function syncSettingsUI() {
 }
 
 function updateLockButtonUI() {
-  const locked = sensors.targetHeadingDeg !== null;
+  const locked = sensors.hasTarget() || tracker.active;
   dom.lockHeadingBtn.textContent = locked ? '🔓 שחרר יעד' : '🎯 נעל יעד';
   dom.lockHeadingBtn.classList.toggle('locked', locked);
   dom.lockHeadingBtn.classList.toggle('primary', !locked);
@@ -485,16 +649,51 @@ function updateLockButtonUI() {
 dom.startCameraBtn.addEventListener('click', startCameraMode);
 dom.startSimBtn.addEventListener('click', startSimulationMode);
 
+dom.depthToggleBtn.addEventListener('click', async () => {
+  if (depthAI.status === 'loading') {
+    showToast(`עדיין טוען את Depth Anything V2 (${depthAI.progress}%)...`);
+    return;
+  }
+
+  if (depthAI.status !== 'ready') {
+    await activatePerceptionMode('hybrid');
+    return;
+  }
+
+  // Cycle modes once loaded: hybrid -> depth -> floor -> hybrid
+  const order = ['hybrid', 'depth', 'floor'];
+  const idx = order.indexOf(config.perceptionMode || 'floor');
+  const nextMode = order[(idx + 1) % order.length];
+  await activatePerceptionMode(nextMode);
+  const names = {
+    hybrid: '🧠 מצב היברידי (רצפה 30FPS + Depth Anything V2)',
+    depth: '🗺️ מצב Depth Anything V2 בלבד',
+    floor: '⚡ מצב רצפה בלבד (30FPS)',
+  };
+  showToast(names[nextMode]);
+});
+
 dom.lockHeadingBtn.addEventListener('click', async () => {
   if (!config.simulationMode && !sensors.active) {
     await sensors.start();
   }
-  if (sensors.targetHeadingDeg !== null) {
+  if (sensors.hasTarget() || tracker.active) {
     sensors.clearTargetHeading();
+    tracker.clear();
     showToast('היעד שוחרר');
   } else {
     sensors.lockTargetHeading();
-    showToast('כיוון היעד ננעל קדימה 🎯');
+    // Also lock visual tracker at center-forward if a frame is available
+    if (perception.lastImageData) {
+      tracker.lockAt(
+        perception.lastImageData.data,
+        perception.canvas.width,
+        perception.canvas.height,
+        0.5,
+        0.44
+      );
+    }
+    showToast('כיוון ויעד ננעלו קדימה 🎯');
   }
   updateLockButtonUI();
 });
@@ -512,7 +711,7 @@ dom.calibrateBtn.addEventListener('click', () => {
   }
 });
 
-// Tap anywhere on the camera view -> Tap-to-Go target point (🎯)!
+// Tap anywhere on the camera view -> Visual Lock + Gyro Target Point (🎯)!
 dom.overlayCanvas.addEventListener('click', async (e) => {
   if (!running || paused) return;
 
@@ -529,12 +728,26 @@ dom.overlayCanvas.addEventListener('click', async (e) => {
   const canvasX = ((e.clientX - rect.left) / rect.width) * dom.overlayCanvas.width;
   const canvasY = ((e.clientY - rect.top) / rect.height) * dom.overlayCanvas.height;
 
-  // Map tap into the exact active uncropped camera viewRect
-  const nx = Math.max(0, Math.min(1, (canvasX - activeViewRect.dx) / activeViewRect.dw));
-  const ny = Math.max(0, Math.min(1, (canvasY - activeViewRect.dy) / activeViewRect.dh));
+  const nx = Math.max(0.05, Math.min(0.95, (canvasX - activeViewRect.dx) / activeViewRect.dw));
+  const ny = Math.max(0.08, Math.min(0.92, (canvasY - activeViewRect.dy) / activeViewRect.dh));
 
   const offsetDeg = computeTapAngleOffsetDeg(nx, config.cameraFovDeg || 68);
   sensors.lockTargetWithOffset(offsetDeg, ny, true);
+
+  let visualMsg = '';
+  if (perception.lastImageData) {
+    const tState = tracker.lockAt(
+      perception.lastImageData.data,
+      perception.canvas.width,
+      perception.canvas.height,
+      nx,
+      ny
+    );
+    visualMsg = tState.hasTexture
+      ? ' (נעילה ויזואלית + ג׳יירו)'
+      : ' (אזור חלק — גיבוי ג׳יירו פעיל)';
+  }
+
   updateLockButtonUI();
 
   const rounded = Math.round(offsetDeg);
@@ -544,7 +757,7 @@ dom.overlayCanvas.addEventListener('click', async (e) => {
       : rounded > 0
         ? `${rounded}° ימינה`
         : `${Math.abs(rounded)}° שמאלה`;
-  showToast(`🎯 נבחרה נקודת יעד (${dirLabel})`, 2000);
+  showToast(`🎯 יעד ננעל: ${dirLabel}${visualMsg}`, 2200);
 });
 
 dom.pauseBtn.addEventListener('click', () => {
@@ -560,11 +773,35 @@ dom.pauseBtn.addEventListener('click', () => {
 dom.settingsBtn.addEventListener('click', () => {
   populateRearLensSelector();
   syncSettingsUI();
+  updateDepthUI();
   dom.settingsDrawer.classList.remove('hidden');
 });
 
 dom.closeSettingsBtn.addEventListener('click', () => {
   dom.settingsDrawer.classList.add('hidden');
+});
+
+dom.optPerceptionMode.addEventListener('change', async () => {
+  await activatePerceptionMode(dom.optPerceptionMode.value);
+});
+
+dom.optDepthPip.addEventListener('change', () => {
+  config.showDepthPip = dom.optDepthPip.checked;
+  saveConfig(config);
+});
+
+dom.optDepthWeight.addEventListener('input', () => {
+  const pct = Number(dom.optDepthWeight.value);
+  config.depthWeight = pct / 100;
+  dom.valDepthWeight.textContent = `${pct}%`;
+  saveConfig(config);
+});
+
+dom.optDepthNear.addEventListener('input', () => {
+  const pct = Number(dom.optDepthNear.value);
+  config.depthNearThreshold = pct / 100;
+  dom.valDepthNear.textContent = `${pct}%`;
+  saveConfig(config);
 });
 
 dom.optRearLens.addEventListener('change', async () => {
@@ -612,7 +849,6 @@ dom.fullscreenBtn.addEventListener('click', async () => {
   }
 });
 
-// Settings change handlers
 dom.optDebugOverlay.addEventListener('change', () => {
   config.showDebugOverlay = dom.optDebugOverlay.checked;
   saveConfig(config);
@@ -647,6 +883,13 @@ dom.optSectors.addEventListener('input', () => {
   saveConfig(config);
 });
 
+if (dom.optVehicleWidth) {
+  dom.optVehicleWidth.addEventListener('change', () => {
+    config.vehicleWidthMargin = Number(dom.optVehicleWidth.value);
+    saveConfig(config);
+  });
+}
+
 dom.optStop.addEventListener('input', () => {
   const pct = Number(dom.optStop.value);
   config.stopThreshold = pct / 100;
@@ -672,10 +915,10 @@ dom.resetConfigBtn.addEventListener('click', () => {
   config = { ...DEFAULT_CONFIG, simulationMode: sim };
   saveConfig(config);
   syncSettingsUI();
+  updateDepthUI();
   showToast('ההגדרות אופסו לברירת המחדל');
 });
 
-// Phase 2 ESP32 BLE Button
 dom.connectBleBtn.addEventListener('click', async () => {
   if (output.ble.connected) {
     output.ble.disconnect();
@@ -688,7 +931,6 @@ dom.connectBleBtn.addEventListener('click', async () => {
   }
 });
 
-// Simulation controls
 dom.simHeadingSlider.addEventListener('input', () => {
   const val = Number(dom.simHeadingSlider.value);
   dom.simHeadingVal.textContent = `${val}°`;
@@ -700,7 +942,6 @@ dom.simScenarioLeft.addEventListener('click', () => simulator.setScenario('left'
 dom.simScenarioBlocked.addEventListener('click', () => simulator.setScenario('blocked'));
 dom.simScenarioClear.addEventListener('click', () => simulator.setScenario('clear'));
 
-// Keep Wake Lock alive if user switches back to tab
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && running && !config.simulationMode) {
     requestWakeLock();
@@ -712,4 +953,5 @@ window.addEventListener('resize', resizeCanvases);
 syncSettingsUI();
 updateLockButtonUI();
 updateCameraButtonsUI();
+updateDepthUI();
 resizeCanvases();

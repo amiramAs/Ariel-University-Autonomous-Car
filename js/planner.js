@@ -113,22 +113,37 @@ export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config, o
   }
   const headingWeight = hasGoal ? (config.headingWeight ?? 0.55) : 0.14;
 
-  // Score each sector using neighbor-aware clearance (VFH-inspired) minus heading penalty
+  // Score each sector using vehicle-width C-space footprint inflation (rejects narrow gaps like between chair legs!)
+  const widthMargin = Math.max(0, Math.round(config.vehicleWidthMargin ?? 1));
   const scores = new Array(n).fill(-Infinity);
   let bestIdx = -1;
   let bestScore = -Infinity;
 
   for (let i = 0; i < n; i++) {
     const s = sectors[i];
-    if (s.clearance < minPassable) {
+
+    // Compute worst-case clearance across the jeep's real width footprint `[i - widthMargin .. i + widthMargin]`
+    const winStart = Math.max(0, i - widthMargin);
+    const winEnd = Math.min(n - 1, i + widthMargin);
+    let footprintMin = s.clearance;
+    let footprintSum = 0;
+    let footprintCount = 0;
+    for (let j = winStart; j <= winEnd; j++) {
+      const c = sectors[j].clearance;
+      if (c < footprintMin) footprintMin = c;
+      footprintSum += c;
+      footprintCount++;
+    }
+
+    // Reject sectors where the jeep's body wouldn't physically fit (e.g. gap between chair legs!)
+    if (s.clearance < minPassable || footprintMin < minPassable) {
       scores[i] = -Infinity;
       continue;
     }
 
-    const leftC = i > 0 ? sectors[i - 1].clearance : s.clearance;
-    const rightC = i < n - 1 ? sectors[i + 1].clearance : s.clearance;
-    // Prefer wide open corridors over narrow gaps next to an obstacle
-    const corridorClearance = 0.6 * s.clearance + 0.2 * leftC + 0.2 * rightC;
+    const avgCorridor = footprintSum / Math.max(1, footprintCount);
+    // Combine minimum bottleneck clearance + average corridor openness
+    const corridorClearance = 0.55 * footprintMin + 0.45 * avgCorridor;
 
     const angleDiffNorm = Math.abs(s.angleDeg - desiredAngleDeg) / 60;
     const straightBias = i === centerIdx && desiredAngleDeg === 0 ? centerBonus : 0;
@@ -137,7 +152,8 @@ export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config, o
     const centerDangerPenalty =
       i === centerIdx && centerSector.clearance < cautionThr ? 0.25 : 0;
 
-    const score = corridorClearance - angleDiffNorm * headingWeight + straightBias - centerDangerPenalty;
+    const score =
+      corridorClearance - angleDiffNorm * headingWeight + straightBias - centerDangerPenalty;
     scores[i] = score;
 
     if (score > bestScore) {
@@ -151,7 +167,7 @@ export function decideNavigationFrame(sectors, targetRelativeAngleDeg, config, o
       command: COMMANDS.STOP,
       bestSectorIndex: -1,
       steeringAngleDeg: 0,
-      reason: 'אין מעבר פנוי — עצור',
+      reason: 'מעבר צר מדי לרכב — עצור',
       scores,
     };
   }
