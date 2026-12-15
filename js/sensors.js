@@ -4,17 +4,19 @@
  * Uses DeviceOrientationEvent (alpha, beta, gamma) and converts them into a 3D rotation
  * matrix to project the rear camera's forward axis onto the horizontal ground plane.
  *
- * Why this matters:
- * Reading `event.alpha` directly suffers from Gimbal Lock jumps when a phone is mounted
- * upright (beta ~ 70°-100°) on the car's roll bar. Projecting the rear camera vector
- * `(0, 0, -1)` avoids those sudden 180° flips completely.
+ * Improvements in this branch:
+ * - Fixes the lock-before-first-reading bug (no longer freezes virtualHeadingDeg = 0).
+ * - Listens to both `deviceorientation` and `deviceorientationabsolute` for maximum
+ *   Android Chrome compatibility.
+ * - Supports sensor fusion with the Visual Tracker (`syncTargetFromVisualAngle`) to
+ *   eliminate gyro drift while visually locked and provide gyro prediction when occluded.
  */
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
 /**
- * Wraps an angle in degrees into [-180, 180).
+ * Wraps an angle in degrees into [-180, 180].
  */
 export function wrapAngleDeg(deg) {
   let a = ((deg + 180) % 360 + 360) % 360 - 180;
@@ -95,14 +97,18 @@ export class HeadingSensor {
   constructor() {
     this.supported = typeof window !== 'undefined' && 'DeviceOrientationEvent' in window;
     this.active = false;
+    this.sourceEventType = null; // 'deviceorientation' | 'deviceorientationabsolute'
     this.currentHeadingDeg = null;
+    this.prevHeadingDeg = null;
     this.targetHeadingDeg = null;
-    this.targetNormY = 0.45; // Visual vertical anchor for Tap-to-Go marker
+    this.pendingTargetOffsetDeg = null; // Resolves as soon as first real gyro tick arrives
+    this.targetNormY = 0.45;
     this.targetIsFromTap = false;
     this.smoothedSin = null;
     this.smoothedCos = null;
-    this.virtualHeadingDeg = null; // Used in simulation/desktop testing
-    this._onOrientation = this._handleOrientation.bind(this);
+    this.virtualHeadingDeg = null; // Strictly for simulation mode!
+    this._onRelative = (e) => this._handleOrientation(e, 'deviceorientation');
+    this._onAbsolute = (e) => this._handleOrientation(e, 'deviceorientationabsolute');
     this._listeners = new Set();
   }
 
@@ -128,9 +134,9 @@ export class HeadingSensor {
     }
 
     if (!this.active) {
-      // Prefer relative orientation (`deviceorientation`) over magnetometer-heavy absolute
-      // because electric motors & metal desks indoors can distort compass readings.
-      window.addEventListener('deviceorientation', this._onOrientation, true);
+      // Listen to both relative and absolute orientation so Pixel/Android Chrome always works
+      window.addEventListener('deviceorientation', this._onRelative, true);
+      window.addEventListener('deviceorientationabsolute', this._onAbsolute, true);
       this.active = true;
     }
     return true;
@@ -138,13 +144,29 @@ export class HeadingSensor {
 
   stop() {
     if (this.active) {
-      window.removeEventListener('deviceorientation', this._onOrientation, true);
+      window.removeEventListener('deviceorientation', this._onRelative, true);
+      window.removeEventListener('deviceorientationabsolute', this._onAbsolute, true);
       this.active = false;
     }
   }
 
-  _handleOrientation(event) {
+  _handleOrientation(event, eventType) {
     if (event.alpha === null || event.beta === null || event.gamma === null) return;
+    if (Number.isNaN(event.alpha) || Number.isNaN(event.beta) || Number.isNaN(event.gamma)) return;
+
+    // Lock onto whichever orientation stream delivers real data first (prefer relative over absolute)
+    if (!this.sourceEventType) {
+      this.sourceEventType = eventType;
+    } else if (this.sourceEventType !== eventType) {
+      // If relative starts working after absolute, switch to relative (less magnetic interference)
+      if (this.sourceEventType === 'deviceorientationabsolute' && eventType === 'deviceorientation') {
+        this.sourceEventType = eventType;
+        this.smoothedSin = null;
+        this.smoothedCos = null;
+      } else {
+        return;
+      }
+    }
 
     const rawDeg = computeCameraHeadingDeg(event.alpha, event.beta, event.gamma);
     const rad = rawDeg * DEG_TO_RAD;
@@ -152,7 +174,7 @@ export class HeadingSensor {
     const c = Math.cos(rad);
 
     // Circular exponential smoothing avoids jitter and 359° <-> 0° wrap glitches
-    const blend = 0.28;
+    const blend = 0.35;
     if (this.smoothedSin === null) {
       this.smoothedSin = s;
       this.smoothedCos = c;
@@ -165,6 +187,14 @@ export class HeadingSensor {
       Math.atan2(this.smoothedSin, this.smoothedCos) * RAD_TO_DEG
     );
 
+    // Resolve any pending target lock that was requested before the first gyro tick arrived
+    if (this.pendingTargetOffsetDeg !== null && this.virtualHeadingDeg === null) {
+      this.targetHeadingDeg = normalizeHeadingDeg(
+        this.currentHeadingDeg + this.pendingTargetOffsetDeg
+      );
+      this.pendingTargetOffsetDeg = null;
+    }
+
     for (const cb of this._listeners) {
       cb(this.getState());
     }
@@ -172,11 +202,33 @@ export class HeadingSensor {
 
   setVirtualHeading(deg) {
     this.virtualHeadingDeg = deg === null ? null : normalizeHeadingDeg(deg);
+    if (this.virtualHeadingDeg !== null && this.pendingTargetOffsetDeg !== null) {
+      this.targetHeadingDeg = normalizeHeadingDeg(
+        this.virtualHeadingDeg + this.pendingTargetOffsetDeg
+      );
+      this.pendingTargetOffsetDeg = null;
+    }
   }
 
   getEffectiveHeading() {
     if (this.virtualHeadingDeg !== null) return this.virtualHeadingDeg;
     return this.currentHeadingDeg;
+  }
+
+  /**
+   * Returns heading change (deg) since the last call to consumeHeadingDelta().
+   * Used to predict where a visually tracked object moved during fast turns.
+   */
+  consumeHeadingDelta() {
+    const cur = this.getEffectiveHeading();
+    if (cur === null) return 0;
+    if (this.prevHeadingDeg === null) {
+      this.prevHeadingDeg = cur;
+      return 0;
+    }
+    const delta = wrapAngleDeg(cur - this.prevHeadingDeg);
+    this.prevHeadingDeg = cur;
+    return delta;
   }
 
   lockTargetHeading() {
@@ -185,27 +237,58 @@ export class HeadingSensor {
 
   /**
    * Locks a target heading at `offsetDeg` relative to the phone's current heading
-   * (used by Tap-to-Go when the user taps a point anywhere on the screen).
+   * without corrupting `virtualHeadingDeg` if real sensors haven't emitted yet.
    */
   lockTargetWithOffset(offsetDeg = 0, normY = 0.45, fromTap = true) {
-    let heading = this.getEffectiveHeading();
-    if (heading === null) {
-      // Fallback for desktop testing without sensors: lock virtual 0°
-      this.virtualHeadingDeg = 0;
-      heading = 0;
-    }
-    this.targetHeadingDeg = normalizeHeadingDeg(heading + offsetDeg);
-    this.targetNormY = Math.max(0.18, Math.min(0.85, normY));
+    this.targetNormY = Math.max(0.16, Math.min(0.84, normY));
     this.targetIsFromTap = fromTap;
+
+    const heading = this.getEffectiveHeading();
+    if (heading === null) {
+      // Wait for real gyro tick instead of overwriting virtualHeadingDeg!
+      this.pendingTargetOffsetDeg = offsetDeg;
+      this.targetHeadingDeg = null;
+      return null;
+    }
+    this.pendingTargetOffsetDeg = null;
+    this.targetHeadingDeg = normalizeHeadingDeg(heading + offsetDeg);
     return this.targetHeadingDeg;
+  }
+
+  /**
+   * Sensor Fusion: when the visual tracker has a strong lock on the tapped object,
+   * gently syncs the gyro target heading to eliminate drift!
+   */
+  syncTargetFromVisualAngle(visualAngleDeg, normY = null) {
+    if (normY !== null) {
+      this.targetNormY = Math.max(0.16, Math.min(0.84, normY));
+    }
+    const heading = this.getEffectiveHeading();
+    if (heading === null) return;
+    const measuredTarget = normalizeHeadingDeg(heading + visualAngleDeg);
+    if (this.targetHeadingDeg === null) {
+      this.targetHeadingDeg = measuredTarget;
+      return;
+    }
+    // Gentle circular blend toward visually observed bearing
+    const err = wrapAngleDeg(measuredTarget - this.targetHeadingDeg);
+    this.targetHeadingDeg = normalizeHeadingDeg(this.targetHeadingDeg + err * 0.25);
   }
 
   clearTargetHeading() {
     this.targetHeadingDeg = null;
+    this.pendingTargetOffsetDeg = null;
     this.targetIsFromTap = false;
   }
 
+  hasTarget() {
+    return this.targetHeadingDeg !== null || this.pendingTargetOffsetDeg !== null;
+  }
+
   getTargetRelativeAngle() {
+    if (this.pendingTargetOffsetDeg !== null && this.getEffectiveHeading() === null) {
+      return this.pendingTargetOffsetDeg;
+    }
     return computeTargetRelativeAngle(this.targetHeadingDeg, this.getEffectiveHeading());
   }
 
@@ -213,8 +296,10 @@ export class HeadingSensor {
     return {
       supported: this.supported,
       active: this.active,
+      sourceEventType: this.sourceEventType,
       hasReading: this.getEffectiveHeading() !== null,
       isVirtual: this.virtualHeadingDeg !== null,
+      hasTarget: this.hasTarget(),
       currentHeadingDeg: this.getEffectiveHeading(),
       targetHeadingDeg: this.targetHeadingDeg,
       targetNormY: this.targetNormY,
